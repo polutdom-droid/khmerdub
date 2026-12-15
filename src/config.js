@@ -7,8 +7,12 @@ export const VOICES = [
   { id: 'km-KH-SreymomNeural', label: 'ស្រីមុំ (Sreymom) — ស្រី' },
 ];
 
-export const GEMINI_MODELS = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite'];
-export const DEFAULT_MODEL = 'gemini-2.5-flash';
+// If the chosen model fails (retired / not available for this key), the next ones are tried.
+export const GEMINI_MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.6-flash'];
+export const DEFAULT_MODEL = 'gemini-3.8-flash';
+
+// Azure Speech regions (free F0 tier works in all of them).
+export const AZURE_REGIONS = ['southeastasia', 'eastasia', 'eastus', 'westeurope', 'japaneast', 'australiaeast'];
 
 // Number of TTS requests sent at the same time.
 export const TTS_CONCURRENCY = 3;

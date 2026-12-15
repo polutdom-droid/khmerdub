@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { APP_NAME, APP_TAGLINE, VOICES, GEMINI_MODELS, DEFAULT_MODEL, TTS_CONCURRENCY } from './config.js';
+import { APP_NAME, APP_TAGLINE, VOICES, GEMINI_MODELS, DEFAULT_MODEL, TTS_CONCURRENCY, AZURE_REGIONS } from './config.js';
 import { decodeMedia, decodeBytes, toSpeechWav, encodeWav, mixDub } from './lib/audio.js';
 import { transcribeAndTranslate } from './lib/gemini.js';
 import { fetchTts, pool } from './lib/tts.js';
@@ -15,9 +15,14 @@ const baseName = (f) => (f?.name || 'video').replace(/\.[^.]+$/, '');
 
 export default function App() {
   const [apiKey, setApiKey] = useState(() => load('kd_key', ''));
-  const [model, setModel] = useState(() => load('kd_model', DEFAULT_MODEL));
+  const [model, setModel] = useState(() => {
+    const m = load('kd_model', DEFAULT_MODEL);
+    return /^gemini-(1|2)\./.test(m) ? DEFAULT_MODEL : m; // old models are closed to new users
+  });
   const [extra, setExtra] = useState(() => load('kd_extra', ''));
   const [showKey, setShowKey] = useState(false);
+  const [azureKey, setAzureKey] = useState(() => load('kd_azkey', ''));
+  const [azureRegion, setAzureRegion] = useState(() => load('kd_azregion', 'southeastasia'));
 
   const [file, setFile] = useState(null);
   const [fileUrl, setFileUrl] = useState('');
@@ -28,6 +33,8 @@ export default function App() {
   const [maleVoice, setMaleVoice] = useState(VOICES[0].id);
   const [femaleVoice, setFemaleVoice] = useState(VOICES[1].id);
   const [baseRate, setBaseRate] = useState(0);
+  const [malePitch, setMalePitch] = useState(0);
+  const [femalePitch, setFemalePitch] = useState(0);
   const [bgVolume, setBgVolume] = useState(15);
   const [autoFit, setAutoFit] = useState(true);
 
@@ -44,6 +51,8 @@ export default function App() {
   useEffect(() => save('kd_key', apiKey), [apiKey]);
   useEffect(() => save('kd_model', model), [model]);
   useEffect(() => save('kd_extra', extra), [extra]);
+  useEffect(() => save('kd_azkey', azureKey), [azureKey]);
+  useEffect(() => save('kd_azregion', azureRegion), [azureRegion]);
 
   const duration = originalRef.current?.duration || 0;
 
@@ -77,7 +86,7 @@ export default function App() {
       setStatus('កំពុងរៀបចំសំឡេង…');
       const wav = await toSpeechWav(originalRef.current);
       const segs = await transcribeAndTranslate({
-        apiKey: apiKey.trim(), model: model.trim() || DEFAULT_MODEL, wavBlob: wav,
+        apiKey: apiKey.trim(), model: model.trim() || DEFAULT_MODEL, fallbacks: GEMINI_MODELS, wavBlob: wav,
         duration: originalRef.current.duration, extra, onStatus: setStatus,
       });
       setSegments(segs.map((s, i) => ({ ...s, id: `${Date.now()}-${i}` })));
@@ -105,10 +114,12 @@ export default function App() {
     try {
       const clips = await pool(segs, TTS_CONCURRENCY, async (s, i) => {
         const voice = s.gender === 'female' ? femaleVoice : maleVoice;
+        const pitch = s.gender === 'female' ? femalePitch : malePitch;
+        const tts = (r) => fetchTts({ text: s.khmer, voice, rate: r, pitch, azureKey: azureKey.trim(), azureRegion });
         const next = segs[i + 1];
         const slot = Math.max(0.5, (next ? next.start : duration) - s.start);
         let rate = baseRate;
-        let buffer = await decodeBytes(await fetchTts({ text: s.khmer, voice, rate }));
+        let buffer = await decodeBytes(await tts(rate));
         let playbackRate = 1;
         if (autoFit && buffer.duration > slot * 1.03) {
           // Speak faster so the line fits before the next one starts.
@@ -116,7 +127,7 @@ export default function App() {
           const newRate = Math.min(60, rate + needed);
           if (newRate > rate) {
             rate = newRate;
-            buffer = await decodeBytes(await fetchTts({ text: s.khmer, voice, rate }));
+            buffer = await decodeBytes(await tts(rate));
           }
           if (buffer.duration > slot * 1.03) playbackRate = Math.min(1.2, buffer.duration / slot);
         }
@@ -146,7 +157,11 @@ export default function App() {
       downloadBlob(out, `${baseName(file)}_khmer.mp4`);
       setStatus('វីដេអូ Dub រួចរាល់ ហើយបានទាញយកហើយ!');
     } catch (e) {
-      setError(e.message || String(e)); setStatus('');
+      const m = e.message || String(e);
+      setError(/ffmpeg|wasm|Worker|import/i.test(m) && !/^ffmpeg បរាជ័យ/.test(m)
+        ? `មិនអាចដំណើរការ ffmpeg បានទេ (${m})។ សាក browser Chrome ឬ Edge លើកុំព្យូទ័រ ឬទាញយក WAV ជំនួស។`
+        : m);
+      setStatus('');
     } finally { setBusy(''); }
   }
 
@@ -182,6 +197,23 @@ export default function App() {
         <p className="hint">
           យក key ឥតគិតថ្លៃពី <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Google AI Studio</a>។
           Key ត្រូវបានរក្សាទុកតែក្នុង browser របស់អ្នកប៉ុណ្ណោះ។
+        </p>
+      </section>
+
+      <section className="card">
+        <h2><span className="num">🔊</span> Azure Speech (សំឡេងខ្មែរ)</h2>
+        <div className="row">
+          <label className="grow">Azure Speech key
+            <input type={showKey ? 'text' : 'password'} value={azureKey} onChange={(e) => setAzureKey(e.target.value)} placeholder="ទុកទទេ ប្រសិនបើបានដាក់ក្នុង Vercel" autoComplete="off" />
+          </label>
+          <label>Region
+            <input list="regions" value={azureRegion} onChange={(e) => setAzureRegion(e.target.value)} />
+            <datalist id="regions">{AZURE_REGIONS.map((r) => <option key={r} value={r} />)}</datalist>
+          </label>
+        </div>
+        <p className="hint">
+          បង្កើត Speech resource ឥតគិតថ្លៃ (Free F0 ≈ 500,000 តួអក្សរ/ខែ) នៅ <a href="https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices" target="_blank" rel="noreferrer">Azure Portal</a>
+          ហើយ copy “Key 1” និង “Location/Region” ពីទំព័រ Keys and Endpoint។
         </p>
       </section>
 
@@ -261,6 +293,14 @@ export default function App() {
               <input type="range" min="0" max="100" value={bgVolume} onChange={(e) => setBgVolume(Number(e.target.value))} />
             </label>
           </div>
+          <div className="row">
+            <label className="grow">កម្រិតសំឡេងប្រុស (pitch): {malePitch > 0 ? '+' : ''}{malePitch}%
+              <input type="range" min="-30" max="30" value={malePitch} onChange={(e) => setMalePitch(Number(e.target.value))} />
+            </label>
+            <label className="grow">កម្រិតសំឡេងស្រី (pitch): {femalePitch > 0 ? '+' : ''}{femalePitch}%
+              <input type="range" min="-30" max="30" value={femalePitch} onChange={(e) => setFemalePitch(Number(e.target.value))} />
+            </label>
+          </div>
           <label className="check">
             <input type="checkbox" checked={autoFit} onChange={(e) => setAutoFit(e.target.checked)} />
             និយាយលឿនដោយស្វ័យប្រវត្តិ បើឃ្លាវែងជាងពេលវេលា
@@ -294,7 +334,7 @@ export default function App() {
         </div>
       )}
 
-      <footer>{APP_NAME} · Gemini AI + Edge TTS · ដំណើរការក្នុង browser របស់អ្នក</footer>
+      <footer>{APP_NAME} · Gemini AI + Azure Speech · ដំណើរការក្នុង browser របស់អ្នក</footer>
     </div>
   );
 }

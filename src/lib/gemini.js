@@ -44,7 +44,26 @@ function blobToBase64(blob) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export async function transcribeAndTranslate({ apiKey, model, wavBlob, duration, extra, onStatus }) {
+function errText(e) {
+  return String(e?.message || e || '');
+}
+
+// Model retired, unknown, or not available for this key → try the next model.
+function isModelProblem(e) {
+  const s = errText(e);
+  return /\b(404|NOT_FOUND)\b/.test(s) || /not (found|supported)|no longer available|is not available|limited|deprecated/i.test(s);
+}
+
+function friendly(e) {
+  const s = errText(e);
+  if (/API key not valid|API_KEY_INVALID/i.test(s)) return new Error('Gemini API key មិនត្រឹមត្រូវ។ សូមពិនិត្យ key ម្តងទៀត។');
+  if (/\b429\b|RESOURCE_EXHAUSTED|quota/i.test(s)) return new Error('Gemini: ប្រើលើសកំណត់ (quota) ហើយ។ សូមរង់ចាំបន្តិច ឬប្តូរ model។');
+  if (/\b403\b|PERMISSION_DENIED/i.test(s)) return new Error(`Gemini: គ្មានសិទ្ធិប្រើ (403)។ ${s.slice(0, 200)}`);
+  if (/Failed to fetch|NetworkError/i.test(s)) return new Error('មិនអាចភ្ជាប់ទៅ Gemini បានទេ។ សូមពិនិត្យអ៊ីនធឺណិត។');
+  return new Error(`Gemini error: ${s.slice(0, 300)}`);
+}
+
+export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], wavBlob, duration, extra, onStatus }) {
   if (!apiKey) throw new Error('សូមបញ្ចូល Gemini API key ជាមុនសិន។');
   const ai = new GoogleGenAI({ apiKey });
 
@@ -64,13 +83,25 @@ export async function transcribeAndTranslate({ apiKey, model, wavBlob, duration,
     audioPart = createPartFromUri(uploaded.uri, uploaded.mimeType);
   }
 
-  onStatus?.('Gemini កំពុងស្តាប់ និងបកប្រែ… (អាចចំណាយពេលមួយភ្លែត)');
   try {
-    const res = await ai.models.generateContent({
-      model,
-      contents: [{ role: 'user', parts: [audioPart, { text: buildPrompt(duration, extra) }] }],
-      config: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0.3 },
-    });
+    const candidates = [...new Set([model, ...fallbacks])];
+    let res;
+    let lastErr;
+    for (const m of candidates) {
+      onStatus?.(`Gemini (${m}) កំពុងស្តាប់ និងបកប្រែ… (អាចចំណាយពេលមួយភ្លែត)`);
+      try {
+        res = await ai.models.generateContent({
+          model: m,
+          contents: [{ role: 'user', parts: [audioPart, { text: buildPrompt(duration, extra) }] }],
+          config: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0.3 },
+        });
+        break;
+      } catch (e) {
+        lastErr = e;
+        if (!isModelProblem(e)) throw friendly(e);
+      }
+    }
+    if (!res) throw friendly(lastErr);
     const raw = JSON.parse(res.text || '[]');
     return raw
       .map((s) => ({

@@ -1,8 +1,8 @@
-export async function fetchTts({ text, voice, rate = 0 }) {
+export async function fetchTts({ text, voice, rate = 0, pitch = 0, azureKey = '', azureRegion = '' }) {
   const res = await fetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, voice, rate: Math.round(rate) }),
+    body: JSON.stringify({ text, voice, rate: Math.round(rate), pitch: Math.round(pitch), azureKey, azureRegion }),
   });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;

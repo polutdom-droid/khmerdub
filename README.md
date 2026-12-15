@@ -4,7 +4,7 @@ Dub any video into Khmer:
 
 1. Gemini AI listens to the audio, splits it into timed lines, detects male/female speakers and translates to Khmer.
 2. You review and edit the translation.
-3. Microsoft Edge neural voices (ពិសិដ្ឋ Piseth / ស្រីមុំ Sreymom) speak each line, auto-sped-up to fit the timing.
+3. Microsoft Azure Speech neural voices (ពិសិដ្ឋ Piseth / ស្រីមុំ Sreymom) speak each line, auto-sped-up to fit the timing.
 4. The voice-over is mixed over the (quieter) original audio and put back into the video in your browser (ffmpeg.wasm).
 
 Exports: dubbed **MP4**, dubbed **WAV**, Khmer **SRT** and original-language **SRT**.
@@ -14,7 +14,10 @@ Exports: dubbed **MP4**, dubbed **WAV**, Khmer **SRT** and original-language **S
 1. Create a new GitHub repository and upload all the files in this folder.
 2. Go to https://vercel.com/new, import the repository and press **Deploy**
    (Vercel detects Vite automatically; `api/tts.js` becomes the TTS server function).
-3. Open your site, paste a Gemini API key from https://aistudio.google.com/apikey and start dubbing.
+3. Get an Azure Speech key (free F0 tier ≈ 500k characters/month): Azure Portal → Create → Speech → copy *Key 1* and *Region*.
+   Either add them in Vercel → Project → Settings → Environment Variables as `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`
+   (then redeploy), or type them into the app.
+4. Open your site, paste a Gemini API key from https://aistudio.google.com/apikey and start dubbing.
 
 Or with the CLI: `npm i -g vercel && vercel --prod`.
 
@@ -23,6 +26,7 @@ Or with the CLI: `npm i -g vercel && vercel --prod`.
 ```bash
 npm install
 npm run dev      # http://localhost:5173  (the /api/tts route works in dev too)
+# optional: AZURE_SPEECH_KEY=... AZURE_SPEECH_REGION=southeastasia npm run dev
 ```
 
 ## Customise
@@ -35,7 +39,8 @@ npm run dev      # http://localhost:5173  (the /api/tts route works in dev too)
 ## Notes
 
 - The Gemini key is stored only in the user's browser (localStorage) and sent directly to Google.
-- Edge TTS is an unofficial Microsoft endpoint; if Microsoft changes it, update `CHROMIUM_FULL_VERSION`
-  in `api/tts.js` (match the latest version used by the Python `edge-tts` project).
+- Voices come from the official Azure Speech REST API. If AZURE_SPEECH_KEY is set in Vercel, anyone using your site
+  spends your quota — keep the site link private or leave the env vars empty so each user enters their own key.
+- If a Gemini model is retired or unavailable for a key, the app automatically tries the next model in `src/config.js`.
 - MP4 export downloads ffmpeg.wasm (~30 MB) once from jsDelivr. Very long/large videos may run out of browser memory;
   for those, download the WAV and combine it with your video editor.
