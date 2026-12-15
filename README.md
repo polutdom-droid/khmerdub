@@ -4,7 +4,7 @@ Dub any video into Khmer:
 
 1. Gemini AI listens to the audio, splits it into timed lines, detects male/female speakers and translates to Khmer.
 2. You review and edit the translation.
-3. Each line is spoken by Gemini TTS (same Gemini key, default) or Azure Speech (ពិសិដ្ឋ Piseth / ស្រីមុំ Sreymom, needs an Azure key), auto-sped-up to fit the timing.
+3. Each line is spoken by Edge TTS (free, no key, default — `api/edge-tts.py`), Gemini TTS (needs billing) or Azure Speech (ពិសិដ្ឋ Piseth / ស្រីមុំ Sreymom, needs an Azure key), auto-sped-up to fit the timing.
 4. The voice-over is mixed over the (quieter) original audio and put back into the video in your browser (ffmpeg.wasm).
 
 Exports: dubbed **MP4**, dubbed **WAV**, Khmer **SRT** and original-language **SRT**.
@@ -21,11 +21,16 @@ Exports: dubbed **MP4**, dubbed **WAV**, Khmer **SRT** and original-language **S
 
 Or with the CLI: `npm i -g vercel && vercel --prod`.
 
+## Updating Edge TTS
+
+If the free voices stop working (Microsoft changes its service from time to time), raise the version in
+`requirements.txt` to the newest `edge-tts` release (https://pypi.org/project/edge-tts/) and redeploy.
+
 ## Run locally
 
 ```bash
 npm install
-npm run dev      # http://localhost:5173  (the /api/tts route works in dev too)
+npm run dev      # http://localhost:5173  (Azure /api/tts works; for Edge TTS use `npx vercel dev`)
 # optional: AZURE_SPEECH_KEY=... AZURE_SPEECH_REGION=southeastasia npm run dev
 ```
 

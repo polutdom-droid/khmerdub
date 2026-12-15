@@ -1,5 +1,10 @@
 {
   "functions": {
-    "api/tts.js": { "maxDuration": 60 }
+    "api/tts.js": {
+      "maxDuration": 60
+    },
+    "api/edge-tts.py": {
+      "maxDuration": 60
+    }
   }
 }

@@ -31,7 +31,7 @@ export default function App() {
   const originalRef = useRef(null); // decoded AudioBuffer of the upload
 
   const [segments, setSegments] = useState([]);
-  const [engine, setEngine] = useState(() => load('kd_engine', 'gemini'));
+  const [engine, setEngine] = useState(() => load('kd_engine2', 'edge'));
   const [maleVoice, setMaleVoice] = useState(VOICES[0].id);
   const [femaleVoice, setFemaleVoice] = useState(VOICES[1].id);
   const [gMale, setGMale] = useState(() => load('kd_gmale', 'Orus'));
@@ -56,7 +56,7 @@ export default function App() {
   useEffect(() => save('kd_model', model), [model]);
   useEffect(() => save('kd_extra', extra), [extra]);
   useEffect(() => save('kd_azkey', azureKey), [azureKey]);
-  useEffect(() => save('kd_engine', engine), [engine]);
+  useEffect(() => save('kd_engine2', engine), [engine]);
   useEffect(() => save('kd_gmale', gMale), [gMale]);
   useEffect(() => save('kd_gfemale', gFemale), [gFemale]);
   useEffect(() => save('kd_azregion', azureRegion), [azureRegion]);
@@ -136,7 +136,10 @@ export default function App() {
         } else {
           const voice = female ? femaleVoice : maleVoice;
           const pitch = female ? femalePitch : malePitch;
-          const tts = (r) => fetchTts({ text: s.khmer, voice, rate: r, pitch, azureKey: azureKey.trim(), azureRegion });
+          const tts = (r) => fetchTts({
+            text: s.khmer, voice, rate: r, pitch, azureKey: azureKey.trim(), azureRegion,
+            endpoint: engine === 'edge' ? '/api/edge-tts' : '/api/tts',
+          });
           let rate = baseRate;
           buffer = await decodeBytes(await tts(rate));
           if (autoFit && buffer.duration > slot * 1.03) {
@@ -277,7 +280,8 @@ export default function App() {
           <h2><span className="num">4</span> បង្កើតសំឡេងខ្មែរ</h2>
           <label>ម៉ាស៊ីនសំឡេង (Voice engine)
             <select value={engine} onChange={(e) => setEngine(e.target.value)}>
-              <option value="gemini">Gemini TTS — ប្រើ Gemini key ដដែល (មិនចាំបាច់ key ថ្មី)</option>
+              <option value="edge">Edge TTS — ពិសិដ្ឋ / ស្រីមុំ (ឥតគិតថ្លៃ មិនចាំបាច់ key)</option>
+              <option value="gemini">Gemini TTS — ប្រើ Gemini key (ត្រូវបើក billing)</option>
               <option value="azure">Azure Speech — ពិសិដ្ឋ / ស្រីមុំ (ត្រូវការ Azure key)</option>
             </select>
           </label>
@@ -308,7 +312,7 @@ export default function App() {
                   </select>
                 </label>
               </div>
-              <div className="row">
+              {engine === 'azure' && <div className="row">
                 <label className="grow">Azure Speech key
                   <input type="password" value={azureKey} onChange={(e) => setAzureKey(e.target.value)} placeholder="ទុកទទេ ប្រសិនបើបានដាក់ក្នុង Vercel" autoComplete="off" />
                 </label>
@@ -316,7 +320,7 @@ export default function App() {
                   <input list="regions" value={azureRegion} onChange={(e) => setAzureRegion(e.target.value)} />
                   <datalist id="regions">{AZURE_REGIONS.map((r) => <option key={r} value={r} />)}</datalist>
                 </label>
-              </div>
+              </div>}
             </>
           )}
           <div className="row">
@@ -327,7 +331,7 @@ export default function App() {
               <input type="range" min="0" max="100" value={bgVolume} onChange={(e) => setBgVolume(Number(e.target.value))} />
             </label>
           </div>
-          {engine === 'azure' && <div className="row">
+          {engine !== 'gemini' && <div className="row">
             <label className="grow">កម្រិតសំឡេងប្រុស (pitch): {malePitch > 0 ? '+' : ''}{malePitch}%
               <input type="range" min="-30" max="30" value={malePitch} onChange={(e) => setMalePitch(Number(e.target.value))} />
             </label>
