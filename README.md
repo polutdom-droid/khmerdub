@@ -4,7 +4,7 @@ Dub any video into Khmer:
 
 1. Gemini AI listens to the audio, splits it into timed lines, detects male/female speakers and translates to Khmer.
 2. You review and edit the translation.
-3. Microsoft Azure Speech neural voices (ពិសិដ្ឋ Piseth / ស្រីមុំ Sreymom) speak each line, auto-sped-up to fit the timing.
+3. Each line is spoken by Gemini TTS (same Gemini key, default) or Azure Speech (ពិសិដ្ឋ Piseth / ស្រីមុំ Sreymom, needs an Azure key), auto-sped-up to fit the timing.
 4. The voice-over is mixed over the (quieter) original audio and put back into the video in your browser (ffmpeg.wasm).
 
 Exports: dubbed **MP4**, dubbed **WAV**, Khmer **SRT** and original-language **SRT**.
@@ -14,7 +14,7 @@ Exports: dubbed **MP4**, dubbed **WAV**, Khmer **SRT** and original-language **S
 1. Create a new GitHub repository and upload all the files in this folder.
 2. Go to https://vercel.com/new, import the repository and press **Deploy**
    (Vercel detects Vite automatically; `api/tts.js` becomes the TTS server function).
-3. Get an Azure Speech key (free F0 tier ≈ 500k characters/month): Azure Portal → Create → Speech → copy *Key 1* and *Region*.
+3. (Optional, only for the Azure voice engine) Get an Azure Speech key (free F0 tier ≈ 500k characters/month): Azure Portal → Create → Speech → copy *Key 1* and *Region*.
    Either add them in Vercel → Project → Settings → Environment Variables as `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`
    (then redeploy), or type them into the app.
 4. Open your site, paste a Gemini API key from https://aistudio.google.com/apikey and start dubbing.

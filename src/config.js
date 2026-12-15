@@ -16,3 +16,18 @@ export const AZURE_REGIONS = ['southeastasia', 'eastasia', 'eastus', 'westeurope
 
 // Number of TTS requests sent at the same time.
 export const TTS_CONCURRENCY = 3;
+
+// Voice engines. Gemini uses the same Gemini key; Azure needs its own key.
+export const GEMINI_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];
+export const GEMINI_VOICES = [
+  { id: 'Orus', label: 'Orus — ប្រុស (រឹងមាំ)', gender: 'male' },
+  { id: 'Charon', label: 'Charon — ប្រុស (ពន្យល់)', gender: 'male' },
+  { id: 'Puck', label: 'Puck — ប្រុស (រស់រវើក)', gender: 'male' },
+  { id: 'Fenrir', label: 'Fenrir — ប្រុស (រំភើប)', gender: 'male' },
+  { id: 'Gacrux', label: 'Gacrux — (ចាស់ទុំ)', gender: 'any' },
+  { id: 'Kore', label: 'Kore — ស្រី (រឹងមាំ)', gender: 'female' },
+  { id: 'Aoede', label: 'Aoede — ស្រី (ស្រាល)', gender: 'female' },
+  { id: 'Leda', label: 'Leda — ស្រី (ក្មេង)', gender: 'female' },
+  { id: 'Zephyr', label: 'Zephyr — ស្រី (ភ្លឺ)', gender: 'female' },
+  { id: 'Sulafat', label: 'Sulafat — (កក់ក្តៅ)', gender: 'any' },
+];

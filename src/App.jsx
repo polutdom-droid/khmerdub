@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { APP_NAME, APP_TAGLINE, VOICES, GEMINI_MODELS, DEFAULT_MODEL, TTS_CONCURRENCY, AZURE_REGIONS } from './config.js';
+import { APP_NAME, APP_TAGLINE, VOICES, GEMINI_MODELS, DEFAULT_MODEL, TTS_CONCURRENCY, AZURE_REGIONS, GEMINI_VOICES } from './config.js';
+import { geminiTts } from './lib/geminiTts.js';
 import { decodeMedia, decodeBytes, toSpeechWav, encodeWav, mixDub } from './lib/audio.js';
 import { transcribeAndTranslate } from './lib/gemini.js';
 import { fetchTts, pool } from './lib/tts.js';
@@ -30,8 +31,11 @@ export default function App() {
   const originalRef = useRef(null); // decoded AudioBuffer of the upload
 
   const [segments, setSegments] = useState([]);
+  const [engine, setEngine] = useState(() => load('kd_engine', 'gemini'));
   const [maleVoice, setMaleVoice] = useState(VOICES[0].id);
   const [femaleVoice, setFemaleVoice] = useState(VOICES[1].id);
+  const [gMale, setGMale] = useState(() => load('kd_gmale', 'Orus'));
+  const [gFemale, setGFemale] = useState(() => load('kd_gfemale', 'Kore'));
   const [baseRate, setBaseRate] = useState(0);
   const [malePitch, setMalePitch] = useState(0);
   const [femalePitch, setFemalePitch] = useState(0);
@@ -52,6 +56,9 @@ export default function App() {
   useEffect(() => save('kd_model', model), [model]);
   useEffect(() => save('kd_extra', extra), [extra]);
   useEffect(() => save('kd_azkey', azureKey), [azureKey]);
+  useEffect(() => save('kd_engine', engine), [engine]);
+  useEffect(() => save('kd_gmale', gMale), [gMale]);
+  useEffect(() => save('kd_gfemale', gFemale), [gFemale]);
   useEffect(() => save('kd_azregion', azureRegion), [azureRegion]);
 
   const duration = originalRef.current?.duration || 0;
@@ -112,24 +119,36 @@ export default function App() {
     setError(''); resetOutputs(); setBusy('dub'); setProgress(0);
     let done = 0;
     try {
-      const clips = await pool(segs, TTS_CONCURRENCY, async (s, i) => {
-        const voice = s.gender === 'female' ? femaleVoice : maleVoice;
-        const pitch = s.gender === 'female' ? femalePitch : malePitch;
-        const tts = (r) => fetchTts({ text: s.khmer, voice, rate: r, pitch, azureKey: azureKey.trim(), azureRegion });
+      const useGemini = engine === 'gemini';
+      const clips = await pool(segs, useGemini ? 2 : TTS_CONCURRENCY, async (s, i) => {
+        const female = s.gender === 'female';
         const next = segs[i + 1];
         const slot = Math.max(0.5, (next ? next.start : duration) - s.start);
-        let rate = baseRate;
-        let buffer = await decodeBytes(await tts(rate));
+        let buffer;
         let playbackRate = 1;
-        if (autoFit && buffer.duration > slot * 1.03) {
-          // Speak faster so the line fits before the next one starts.
-          const needed = Math.ceil((buffer.duration / slot - 1) * (100 + rate)) + 3;
-          const newRate = Math.min(60, rate + needed);
-          if (newRate > rate) {
-            rate = newRate;
-            buffer = await decodeBytes(await tts(rate));
+        if (useGemini) {
+          // Gemini has no numeric speed setting: speed is applied while mixing.
+          buffer = await decodeBytes(await geminiTts({ apiKey: apiKey.trim(), text: s.khmer, voice: female ? gFemale : gMale }));
+          playbackRate = 1 + baseRate / 100;
+          if (autoFit && buffer.duration / playbackRate > slot * 1.03) {
+            playbackRate = Math.min(1.35, buffer.duration / slot);
           }
-          if (buffer.duration > slot * 1.03) playbackRate = Math.min(1.2, buffer.duration / slot);
+        } else {
+          const voice = female ? femaleVoice : maleVoice;
+          const pitch = female ? femalePitch : malePitch;
+          const tts = (r) => fetchTts({ text: s.khmer, voice, rate: r, pitch, azureKey: azureKey.trim(), azureRegion });
+          let rate = baseRate;
+          buffer = await decodeBytes(await tts(rate));
+          if (autoFit && buffer.duration > slot * 1.03) {
+            // Speak faster so the line fits before the next one starts.
+            const needed = Math.ceil((buffer.duration / slot - 1) * (100 + rate)) + 3;
+            const newRate = Math.min(60, rate + needed);
+            if (newRate > rate) {
+              rate = newRate;
+              buffer = await decodeBytes(await tts(rate));
+            }
+            if (buffer.duration > slot * 1.03) playbackRate = Math.min(1.2, buffer.duration / slot);
+          }
         }
         done++; setProgress(done / segs.length);
         setStatus(`កំពុងបង្កើតសំឡេង ${done}/${segs.length}…`);
@@ -201,23 +220,6 @@ export default function App() {
       </section>
 
       <section className="card">
-        <h2><span className="num">🔊</span> Azure Speech (សំឡេងខ្មែរ)</h2>
-        <div className="row">
-          <label className="grow">Azure Speech key
-            <input type={showKey ? 'text' : 'password'} value={azureKey} onChange={(e) => setAzureKey(e.target.value)} placeholder="ទុកទទេ ប្រសិនបើបានដាក់ក្នុង Vercel" autoComplete="off" />
-          </label>
-          <label>Region
-            <input list="regions" value={azureRegion} onChange={(e) => setAzureRegion(e.target.value)} />
-            <datalist id="regions">{AZURE_REGIONS.map((r) => <option key={r} value={r} />)}</datalist>
-          </label>
-        </div>
-        <p className="hint">
-          បង្កើត Speech resource ឥតគិតថ្លៃ (Free F0 ≈ 500,000 តួអក្សរ/ខែ) នៅ <a href="https://portal.azure.com/#create/Microsoft.CognitiveServicesSpeechServices" target="_blank" rel="noreferrer">Azure Portal</a>
-          ហើយ copy “Key 1” និង “Location/Region” ពីទំព័រ Keys and Endpoint។
-        </p>
-      </section>
-
-      <section className="card">
         <h2><span className="num">1</span> ជ្រើសរើសវីដេអូ ឬសំឡេង</h2>
         <label
           className="drop"
@@ -273,18 +275,50 @@ export default function App() {
       {segments.length > 0 && (
         <section className="card">
           <h2><span className="num">4</span> បង្កើតសំឡេងខ្មែរ</h2>
-          <div className="row">
-            <label>សំឡេងសម្រាប់អ្នកនិយាយប្រុស
-              <select value={maleVoice} onChange={(e) => setMaleVoice(e.target.value)}>
-                {VOICES.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
-              </select>
-            </label>
-            <label>សំឡេងសម្រាប់អ្នកនិយាយស្រី
-              <select value={femaleVoice} onChange={(e) => setFemaleVoice(e.target.value)}>
-                {VOICES.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
-              </select>
-            </label>
-          </div>
+          <label>ម៉ាស៊ីនសំឡេង (Voice engine)
+            <select value={engine} onChange={(e) => setEngine(e.target.value)}>
+              <option value="gemini">Gemini TTS — ប្រើ Gemini key ដដែល (មិនចាំបាច់ key ថ្មី)</option>
+              <option value="azure">Azure Speech — ពិសិដ្ឋ / ស្រីមុំ (ត្រូវការ Azure key)</option>
+            </select>
+          </label>
+          {engine === 'gemini' ? (
+            <div className="row">
+              <label>សំឡេងសម្រាប់អ្នកនិយាយប្រុស
+                <select value={gMale} onChange={(e) => setGMale(e.target.value)}>
+                  {GEMINI_VOICES.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
+                </select>
+              </label>
+              <label>សំឡេងសម្រាប់អ្នកនិយាយស្រី
+                <select value={gFemale} onChange={(e) => setGFemale(e.target.value)}>
+                  {GEMINI_VOICES.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
+                </select>
+              </label>
+            </div>
+          ) : (
+            <>
+              <div className="row">
+                <label>សំឡេងសម្រាប់អ្នកនិយាយប្រុស
+                  <select value={maleVoice} onChange={(e) => setMaleVoice(e.target.value)}>
+                    {VOICES.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
+                  </select>
+                </label>
+                <label>សំឡេងសម្រាប់អ្នកនិយាយស្រី
+                  <select value={femaleVoice} onChange={(e) => setFemaleVoice(e.target.value)}>
+                    {VOICES.map((v) => <option key={v.id} value={v.id}>{v.label}</option>)}
+                  </select>
+                </label>
+              </div>
+              <div className="row">
+                <label className="grow">Azure Speech key
+                  <input type="password" value={azureKey} onChange={(e) => setAzureKey(e.target.value)} placeholder="ទុកទទេ ប្រសិនបើបានដាក់ក្នុង Vercel" autoComplete="off" />
+                </label>
+                <label>Region
+                  <input list="regions" value={azureRegion} onChange={(e) => setAzureRegion(e.target.value)} />
+                  <datalist id="regions">{AZURE_REGIONS.map((r) => <option key={r} value={r} />)}</datalist>
+                </label>
+              </div>
+            </>
+          )}
           <div className="row">
             <label className="grow">ល្បឿននិយាយ: {baseRate > 0 ? '+' : ''}{baseRate}%
               <input type="range" min="-30" max="40" value={baseRate} onChange={(e) => setBaseRate(Number(e.target.value))} />
@@ -293,14 +327,14 @@ export default function App() {
               <input type="range" min="0" max="100" value={bgVolume} onChange={(e) => setBgVolume(Number(e.target.value))} />
             </label>
           </div>
-          <div className="row">
+          {engine === 'azure' && <div className="row">
             <label className="grow">កម្រិតសំឡេងប្រុស (pitch): {malePitch > 0 ? '+' : ''}{malePitch}%
               <input type="range" min="-30" max="30" value={malePitch} onChange={(e) => setMalePitch(Number(e.target.value))} />
             </label>
             <label className="grow">កម្រិតសំឡេងស្រី (pitch): {femalePitch > 0 ? '+' : ''}{femalePitch}%
               <input type="range" min="-30" max="30" value={femalePitch} onChange={(e) => setFemalePitch(Number(e.target.value))} />
             </label>
-          </div>
+          </div>}
           <label className="check">
             <input type="checkbox" checked={autoFit} onChange={(e) => setAutoFit(e.target.checked)} />
             និយាយលឿនដោយស្វ័យប្រវត្តិ បើឃ្លាវែងជាងពេលវេលា
@@ -334,7 +368,7 @@ export default function App() {
         </div>
       )}
 
-      <footer>{APP_NAME} · Gemini AI + Azure Speech · ដំណើរការក្នុង browser របស់អ្នក</footer>
+      <footer>{APP_NAME} · Gemini AI · ដំណើរការក្នុង browser របស់អ្នក</footer>
     </div>
   );
 }
