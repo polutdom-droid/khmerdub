@@ -54,8 +54,15 @@ function isModelProblem(e) {
   return /\b(404|NOT_FOUND)\b/.test(s) || /not (found|supported)|no longer available|is not available|limited|deprecated/i.test(s);
 }
 
+// Temporary overload / rate limit → wait and retry, then try another model.
+function isBusy(e) {
+  const s = errText(e);
+  return /\b(503|500|502|504|429)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand|INTERNAL/i.test(s);
+}
+
 function friendly(e) {
   const s = errText(e);
+  if (/\b503\b|UNAVAILABLE|high demand|overloaded/i.test(s)) return new Error('Gemini រវល់ខ្លាំងនៅពេលនេះ (ម៉ូដែលទាំងអស់)។ សូមរង់ចាំ 1–2 នាទី ហើយចុចបកប្រែម្តងទៀត។');
   if (/API key not valid|API_KEY_INVALID/i.test(s)) return new Error('Gemini API key មិនត្រឹមត្រូវ។ សូមពិនិត្យ key ម្តងទៀត។');
   if (/\b429\b|RESOURCE_EXHAUSTED|quota/i.test(s)) return new Error('Gemini: ប្រើលើសកំណត់ (quota) ហើយ។ សូមរង់ចាំបន្តិច ឬប្តូរ model។');
   if (/\b403\b|PERMISSION_DENIED/i.test(s)) return new Error(`Gemini: គ្មានសិទ្ធិប្រើ (403)។ ${s.slice(0, 200)}`);
@@ -87,18 +94,29 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], wa
     const candidates = [...new Set([model, ...fallbacks])];
     let res;
     let lastErr;
-    for (const m of candidates) {
-      onStatus?.(`Gemini (${m}) កំពុងស្តាប់ និងបកប្រែ… (អាចចំណាយពេលមួយភ្លែត)`);
-      try {
-        res = await ai.models.generateContent({
-          model: m,
-          contents: [{ role: 'user', parts: [audioPart, { text: buildPrompt(duration, extra) }] }],
-          config: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0.3 },
-        });
-        break;
-      } catch (e) {
-        lastErr = e;
-        if (!isModelProblem(e)) throw friendly(e);
+    outer: for (const m of candidates) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        onStatus?.(
+          attempt === 0
+            ? `Gemini (${m}) កំពុងស្តាប់ និងបកប្រែ… (អាចចំណាយពេលមួយភ្លែត)`
+            : `Gemini (${m}) រវល់ខ្លាំង — កំពុងព្យាយាមម្តងទៀត (${attempt + 1}/3)…`
+        );
+        try {
+          res = await ai.models.generateContent({
+            model: m,
+            contents: [{ role: 'user', parts: [audioPart, { text: buildPrompt(duration, extra) }] }],
+            config: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0.3 },
+          });
+          break outer;
+        } catch (e) {
+          lastErr = e;
+          if (isBusy(e)) {
+            if (attempt < 2) await sleep(4000 * (attempt + 1));
+            continue; // retry, then move to the next model
+          }
+          if (isModelProblem(e)) continue outer;
+          throw friendly(e);
+        }
       }
     }
     if (!res) throw friendly(lastErr);
