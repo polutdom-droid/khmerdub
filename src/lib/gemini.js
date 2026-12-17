@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { sliceWav, sliceOpus, loudness, splitAtPauses } from './audio.js';
 import { TRANSLATE_CONCURRENCY } from '../config.js';
+import { hasForeignScript } from './script.js';
 
 // Given a long recording at once, Gemini tends to skip lines, so it gets short parts.
 const PART_SECONDS = 120;
@@ -24,6 +25,17 @@ const schema = {
   },
 };
 
+const fixSchema = {
+  type: Type.ARRAY,
+  items: {
+    type: Type.OBJECT,
+    properties: { id: { type: Type.INTEGER }, khmer: { type: Type.STRING } },
+    required: ['id', 'khmer'],
+  },
+};
+
+const KHMER_ONLY = 'Write Khmer in Khmer script only. Never use Thai, Lao, Chinese, Japanese or Korean characters, not even for one word or a name: spell names the way they sound in Khmer letters.';
+
 function buildPrompt(duration, extra, context) {
   return `You are a professional dubbing translator for Khmer (Cambodian) audiences.
 Listen to the attached audio (total length ${duration.toFixed(1)} seconds).
@@ -35,6 +47,7 @@ Listen to the attached audio (total length ${duration.toFixed(1)} seconds).
 4. Translate each segment into natural, conversational spoken Khmer, suitable for voice-over.
    Khmer speech is usually longer than the source language, so keep the translation concise enough
    to be spoken within the segment's duration. Write numbers the way they are spoken.
+   ${KHMER_ONLY}
 5. Skip music, silence and non-speech sounds. If there is no speech at all, return an empty array.
 ${context ? `\nThis audio continues a longer video. The lines just before it, for context only (do not repeat them):\n${context}\n` : ''}${extra ? `\nExtra instructions from the user: ${extra}\n` : ''}
 Return only the JSON array.`;
@@ -96,8 +109,9 @@ function slowDown(fast, used, e) {
 }
 
 /** One request, with retries and fallback models. Returns the parsed list, or null if the answer was cut off. */
-async function ask({ ai, models, fast, speech, from, to, prompt, label, onStatus }) {
+async function ask({ ai, models, fast, speech, from, to, prompt, label, onStatus, responseSchema = schema }) {
   const audioPart = async (opus) => {
+    if (!speech) return null; // a question about text only
     const blob = (opus && await sliceOpus(speech, from, to)) || sliceWav(speech, from, to);
     return { inlineData: { mimeType: blob.type, data: await blobToBase64(blob) } };
   };
@@ -114,9 +128,9 @@ async function ask({ ai, models, fast, speech, from, to, prompt, label, onStatus
       try {
         const res = await ai.models.generateContent({
           model: m,
-          contents: [{ role: 'user', parts: [audio, { text: prompt }] }],
+          contents: [{ role: 'user', parts: [audio, { text: prompt }].filter(Boolean) }],
           config: {
-            responseMimeType: 'application/json', responseSchema: schema, temperature: 0.3,
+            responseMimeType: 'application/json', responseSchema, temperature: 0.3,
             // Writing down and translating speech needs little reasoning; the default makes it wait much longer.
             ...(used.lowThinking && { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
           },
@@ -168,6 +182,30 @@ function clean(raw, from, to) {
     const end = s.end > start ? s.end : Math.max(start + 0.5, Math.min(next, start + 4));
     return { ...s, start, end: Math.min(end, to) };
   });
+}
+
+/** Ask again for the lines that contain foreign letters. Lines that stay wrong are left for the user to see. */
+async function fixForeignScript(segments, { ai, models, fast, onStatus }) {
+  for (let round = 0; round < 2; round++) {
+    const bad = segments.filter((s) => hasForeignScript(s.khmer));
+    for (let i = 0; i < bad.length; i += 40) {
+      const batch = bad.slice(i, i + 40);
+      const lines = batch.map((s, id) => ({ id, original: s.original, khmer: s.khmer }));
+      const list = await ask({
+        ai, models, fast, onStatus, responseSchema: fixSchema,
+        label: `កំពុងកែអក្សរដែលមិនមែនខ្មែរ ${Math.min(i + 40, bad.length)}/${bad.length}`,
+        prompt: `These Khmer dubbing lines wrongly contain letters of another script.
+Rewrite each one as natural spoken Khmer with the same meaning and about the same length. ${KHMER_ONLY}
+Return a JSON array with the same ids.
+
+${JSON.stringify(lines)}`,
+      });
+      for (const r of list || []) {
+        const text = String(r.khmer || '').trim();
+        if (batch[r.id] && text && !hasForeignScript(text)) batch[r.id].khmer = text;
+      }
+    }
+  }
 }
 
 /** Stretches with sound but without any line. */
@@ -247,5 +285,10 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
   failed.sort((a, b) => a[0] - b[0]);
   segments.sort((a, b) => a.start - b.start);
   if (!segments.length && failed.length) throw error;
+  if (!stop) {
+    try {
+      await fixForeignScript(segments, { ai, models, fast, onStatus });
+    } catch (e) { console.warn('Could not fix foreign letters:', e); }
+  }
   return { segments, failed, error };
 }

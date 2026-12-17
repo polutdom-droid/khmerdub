@@ -4,6 +4,7 @@ import { geminiTts } from './lib/geminiTts.js';
 import { decodeMedia, toSpeechBuffer, encodeWav, mixDub } from './lib/audio.js';
 import { transcribeAndTranslate } from './lib/gemini.js';
 import { fetchTts } from './lib/tts.js';
+import { hasForeignScript, isSpeakable } from './lib/script.js';
 import { generateClips, placeClips } from './lib/dub.js';
 import { toSrt, downloadBlob } from './lib/srt.js';
 import { DEFAULT_SUB_STYLE } from './lib/subtitles.js';
@@ -130,7 +131,7 @@ export default function App() {
   }
 
   async function onDub() {
-    const segs = segments.filter((s) => s.khmer.trim()).sort((a, b) => a.start - b.start);
+    const segs = segments.filter((s) => isSpeakable(s.khmer)).sort((a, b) => a.start - b.start);
     if (!segs.length) return;
     setError(''); setIssues({}); resetOutputs(); setBusy('dub'); setProgress(0);
     try {
@@ -225,7 +226,7 @@ export default function App() {
 
   const stepReady = useMemo(() => ({
     translate: !!originalRef.current && !!apiKey.trim(),
-    dub: segments.some((s) => s.khmer.trim()),
+    dub: segments.some((s) => isSpeakable(s.khmer)),
   }), [segments, apiKey, file, busy]);
 
   return (
@@ -303,6 +304,7 @@ export default function App() {
                   <button className="icon" title="លុប" onClick={() => remove(s.id)}>✕</button>
                 </div>
                 {s.original && <p className="orig">{s.original}</p>}
+                {hasForeignScript(s.khmer) && <p className="hint warn">⚠ មានអក្សរមិនមែនខ្មែរ — សូមសរសេរជាខ្មែរ</p>}
                 {issues[s.id] && <p className="hint warn">⚠ {issues[s.id]}</p>}
                 <textarea rows={2} value={s.khmer} onChange={(e) => update(s.id, { khmer: e.target.value })} />
               </div>
