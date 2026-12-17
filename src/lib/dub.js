@@ -9,7 +9,7 @@ const PAUSE = 0.05; // shortest silence between two lines, in seconds
 const isFatal = (e) => /\bkey\b|billing|PERMISSION_DENIED|HTTP 40[1345]\b/i.test(String(e?.message || e));
 
 /**
- * lines: [{ id, text, start, slot, key, ... }]; speak(line, rate) returns encoded audio.
+ * lines: [{ id, text, slot, key, speaker }]; speak(line, rate) returns encoded audio.
  * Finished clips stay in `cache` (a Map), so a second run only asks for what failed or changed.
  * Returns { clips: Map id → AudioBuffer, failed: Set of ids, error }.
  */
@@ -20,6 +20,20 @@ export async function generateClips({ lines, speak, cache, concurrency, baseRate
   let stop = false;
   let inARow = 0;
   let next = 0;
+
+  // How fast each voice reads (characters per second at normal speed), learned from finished lines,
+  // so a line that needs to be faster is asked for at the right speed straight away instead of twice.
+  const seen = new Map();
+  const learn = (line, rate, seconds) => {
+    const s = seen.get(line.speaker) || { chars: 0, seconds: 0, n: 0 };
+    s.chars += line.text.length; s.seconds += seconds * (1 + rate / 100); s.n++;
+    seen.set(line.speaker, s);
+  };
+  const fitRate = (line, normalSeconds) => Math.max(baseRate, Math.min(60, Math.ceil((normalSeconds / line.slot - 1) * 100) + 3));
+  const guessRate = (line) => {
+    const s = seen.get(line.speaker);
+    return canSpeedUp && s?.n >= 3 ? fitRate(line, (line.text.length * s.seconds) / s.chars) : baseRate;
+  };
 
   const request = async (line, rate) => {
     for (let attempt = 0; ; attempt++) {
@@ -35,10 +49,14 @@ export async function generateClips({ lines, speak, cache, concurrency, baseRate
   };
 
   const make = async (line) => {
-    const buffer = await request(line, baseRate);
-    if (!canSpeedUp || buffer.duration <= line.slot * 1.03) return buffer;
-    const rate = Math.min(60, baseRate + Math.ceil((buffer.duration / line.slot - 1) * (100 + baseRate)) + 3);
-    if (rate <= baseRate) return buffer;
+    const first = guessRate(line);
+    const buffer = await request(line, first);
+    if (!canSpeedUp) return buffer;
+    learn(line, first, buffer.duration);
+    // Small leftovers are fitted while mixing; only ask again when it is clearly too long.
+    if (buffer.duration <= line.slot * (first > baseRate ? 1.1 : 1.03)) return buffer;
+    const rate = fitRate(line, buffer.duration * (1 + first / 100));
+    if (rate <= first) return buffer;
     try { return await request(line, rate); } catch { return buffer; } // the slower take is better than none
   };
 

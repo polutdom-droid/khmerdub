@@ -15,7 +15,10 @@ export const DEFAULT_MODEL = 'gemini-3.8-flash';
 export const AZURE_REGIONS = ['southeastasia', 'eastasia', 'eastus', 'westeurope', 'japaneast', 'australiaeast'];
 
 // Number of TTS requests sent at the same time.
-export const TTS_CONCURRENCY = 3;
+export const TTS_CONCURRENCY = { edge: 8, azure: 3, gemini: 2 };
+
+// Number of parts of the audio translated at the same time.
+export const TRANSLATE_CONCURRENCY = 3;
 
 // Voice engines. Gemini uses the same Gemini key; Azure needs its own key.
 export const GEMINI_TTS_MODELS = ['gemini-3.8-flash-tts', 'gemini-3.8-flash-lite-tts'];

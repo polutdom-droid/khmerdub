@@ -143,12 +143,12 @@ export default function App() {
         const pitch = female ? femalePitch : malePitch;
         // Gemini has no speed or pitch setting, so those do not matter for its clips.
         const key = JSON.stringify(useGemini ? [engine, voice, text] : [engine, voice, text, pitch, baseRate, autoFit && slot.toFixed(1)]);
-        return { id: s.id, text, slot, voice, pitch, key };
+        return { id: s.id, text, slot, speaker: `${voice} ${pitch}`, voice, pitch, key };
       });
       const { clips, failed, error: ttsError } = await generateClips({
         lines,
         cache: clipCache.current,
-        concurrency: useGemini ? 2 : TTS_CONCURRENCY,
+        concurrency: TTS_CONCURRENCY[engine] || 2,
         baseRate,
         canSpeedUp: autoFit && !useGemini,
         attempts: useGemini ? 1 : 3, // geminiTts already retries by itself

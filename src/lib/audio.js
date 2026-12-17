@@ -54,6 +54,30 @@ export function sliceWav(buffer, from, to) {
   return encodeWav({ numberOfChannels: 1, sampleRate: sr, length: data.length, getChannelData: () => data });
 }
 
+/** The same part as small Ogg/Opus audio (about 8× less to upload), or null if this browser cannot make it. */
+export async function sliceOpus(buffer, from, to) {
+  if (typeof AudioEncoder === 'undefined') return null;
+  try {
+    const { Output, OggOutputFormat, BufferTarget, AudioBufferSource, canEncodeAudio } = await import('mediabunny');
+    const sr = buffer.sampleRate;
+    const bitrate = 32000;
+    if (!await canEncodeAudio('opus', { numberOfChannels: 1, sampleRate: sr, bitrate })) return null;
+    const data = buffer.getChannelData(0).subarray(Math.floor(from * sr), Math.ceil(to * sr));
+    const part = new AudioBuffer({ numberOfChannels: 1, length: data.length, sampleRate: sr });
+    part.copyToChannel(data, 0);
+    const output = new Output({ format: new OggOutputFormat(), target: new BufferTarget() });
+    const source = new AudioBufferSource({ codec: 'opus', bitrate });
+    output.addAudioTrack(source);
+    await output.start();
+    await source.add(part);
+    await output.finalize();
+    return new Blob([output.target.buffer], { type: 'audio/ogg' });
+  } catch (e) {
+    console.warn('Opus encoding failed, sending WAV instead:', e);
+    return null;
+  }
+}
+
 /** Loudness (RMS) between two times. */
 export function loudness(buffer, from, to) {
   const sr = buffer.sampleRate;

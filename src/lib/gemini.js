@@ -1,7 +1,8 @@
-import { GoogleGenAI, Type } from '@google/genai';
-import { sliceWav, loudness, splitAtPauses } from './audio.js';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { sliceWav, sliceOpus, loudness, splitAtPauses } from './audio.js';
+import { TRANSLATE_CONCURRENCY } from '../config.js';
 
-// Given a long recording at once, Gemini tends to skip lines, so it gets short parts one by one.
+// Given a long recording at once, Gemini tends to skip lines, so it gets short parts.
 const PART_SECONDS = 120;
 const MIN_PART_SECONDS = 15;
 // A stretch this long without any line is listened to a second time, if it is not silent.
@@ -81,9 +82,27 @@ function isFatal(e) {
   return /API key not valid|API_KEY_INVALID|\b403\b|PERMISSION_DENIED|Failed to fetch|NetworkError/i.test(errText(e));
 }
 
+/**
+ * After a "bad request", switch off one speed-up (shared by all parts) and say whether to ask again.
+ * `used` is what the failed request had; another part may have switched something off in the meantime.
+ */
+function slowDown(fast, used, e) {
+  if (!/\b400\b|INVALID_ARGUMENT/.test(errText(e)) || isFatal(e)) return false;
+  if (used.opus !== fast.opus || used.lowThinking !== fast.lowThinking) return true;
+  if (fast.lowThinking && (/think/i.test(errText(e)) || !fast.opus)) fast.lowThinking = false;
+  else if (fast.opus) fast.opus = false;
+  else return false;
+  return true;
+}
+
 /** One request, with retries and fallback models. Returns the parsed list, or null if the answer was cut off. */
-async function ask({ ai, models, wav, prompt, label, onStatus }) {
-  const audioPart = { inlineData: { mimeType: 'audio/wav', data: await blobToBase64(wav) } };
+async function ask({ ai, models, fast, speech, from, to, prompt, label, onStatus }) {
+  const audioPart = async (opus) => {
+    const blob = (opus && await sliceOpus(speech, from, to)) || sliceWav(speech, from, to);
+    return { inlineData: { mimeType: blob.type, data: await blobToBase64(blob) } };
+  };
+  let used = { ...fast };
+  let audio = await audioPart(used.opus);
   let lastErr;
   for (const m of [...models]) {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -95,8 +114,12 @@ async function ask({ ai, models, wav, prompt, label, onStatus }) {
       try {
         const res = await ai.models.generateContent({
           model: m,
-          contents: [{ role: 'user', parts: [audioPart, { text: prompt }] }],
-          config: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0.3 },
+          contents: [{ role: 'user', parts: [audio, { text: prompt }] }],
+          config: {
+            responseMimeType: 'application/json', responseSchema: schema, temperature: 0.3,
+            // Writing down and translating speech needs little reasoning; the default makes it wait much longer.
+            ...(used.lowThinking && { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+          },
         });
         // Start with the model that works for the next parts.
         models.splice(models.indexOf(m), 1);
@@ -109,6 +132,12 @@ async function ask({ ai, models, wav, prompt, label, onStatus }) {
         } catch { return null; }
       } catch (e) {
         lastErr = e;
+        if (slowDown(fast, used, e)) {
+          if (used.opus !== fast.opus) audio = await audioPart(fast.opus);
+          used = { ...fast };
+          attempt--; // not a failure of the service
+          continue;
+        }
         if (isBusy(e)) {
           if (attempt < 2) await sleep(4000 * (attempt + 1));
           continue; // retry, then move to the next model
@@ -164,15 +193,18 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
   const models = [...new Set([model, ...fallbacks])];
   const total = Math.min(duration, speech.duration);
   const parts = splitAtPauses(speech, 0, total, PART_SECONDS);
-  let segments = [];
+  const segments = [];
+  const fast = { opus: true, lowThinking: true };
   const failed = [];
   let error;
 
   const translate = async (from, to, label) => {
-    const context = segments.filter((s) => s.end <= from + 0.5).slice(-4)
+    // Parts run side by side, so the lines before this one are only there if they happen to be finished.
+    const context = segments.filter((s) => s.end <= from + 0.5 && s.end > from - 30)
+      .sort((a, b) => a.start - b.start).slice(-4)
       .map((s) => `${s.original} → ${s.khmer}`).join('\n');
     const raw = await ask({
-      ai, models, label, onStatus, wav: sliceWav(speech, from, to), prompt: buildPrompt(to - from, extra, context),
+      ai, models, fast, speech, from, to, label, onStatus, prompt: buildPrompt(to - from, extra, context),
     });
     if (raw) return clean(raw, from, to);
     // The answer was cut off: ask again for smaller pieces.
@@ -182,28 +214,37 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
     return out;
   };
 
-  for (let i = 0; i < parts.length; i++) {
-    const [from, to] = parts[i];
-    const label = `ផ្នែក ${i + 1}/${parts.length}`;
-    try {
-      const found = await translate(from, to, label);
-      segments.push(...found);
-      for (const [a, b] of findGaps(speech, found, from, to)) {
-        try {
-          segments.push(...await translate(a, b, `${label} (ពិនិត្យកន្លែងបាត់)`));
-        } catch (e) {
-          if (isFatal(e)) throw e;
-          failed.push([a, b]); error = friendly(e);
+  let done = 0;
+  let next = 0;
+  let stop = false;
+  const worker = async () => {
+    while (next < parts.length) {
+      const [from, to] = parts[next++];
+      if (stop) { failed.push([from, to]); continue; }
+      const label = () => `បានបកប្រែ ${done}/${parts.length} ផ្នែក`;
+      try {
+        const found = await translate(from, to, label());
+        segments.push(...found);
+        for (const [a, b] of findGaps(speech, found, from, to)) {
+          try {
+            segments.push(...await translate(a, b, `${label()} (ពិនិត្យកន្លែងបាត់)`));
+          } catch (e) {
+            error = friendly(e);
+            failed.push([a, b]);
+            if (isFatal(e)) { stop = true; break; }
+          }
         }
+      } catch (e) {
+        error = friendly(e);
+        failed.push([from, to]);
+        if (isFatal(e)) stop = true;
       }
-    } catch (e) {
-      if (isFatal(e) && !segments.length) throw friendly(e);
-      error = friendly(e);
-      if (isFatal(e)) { failed.push([from, total]); break; }
-      failed.push([from, to]);
+      done++;
+      onStatus?.(label());
     }
-    segments.sort((a, b) => a.start - b.start);
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(TRANSLATE_CONCURRENCY, parts.length) }, worker));
+  failed.sort((a, b) => a[0] - b[0]);
   segments.sort((a, b) => a.start - b.start);
   if (!segments.length && failed.length) throw error;
   return { segments, failed, error };
