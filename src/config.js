@@ -31,3 +31,6 @@ export const GEMINI_VOICES = [
   { id: 'Zephyr', label: 'Zephyr — ស្រី (ភ្លឺ)', gender: 'female' },
   { id: 'Sulafat', label: 'Sulafat — (កក់ក្តៅ)', gender: 'any' },
 ];
+
+// Font for subtitles burned into the video (must also be loaded in index.html).
+export const SUBTITLE_FONT = 'Kantumruy Pro';

@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { APP_NAME, APP_TAGLINE, VOICES, GEMINI_MODELS, DEFAULT_MODEL, TTS_CONCURRENCY, AZURE_REGIONS, GEMINI_VOICES } from './config.js';
 import { geminiTts } from './lib/geminiTts.js';
-import { decodeMedia, decodeBytes, toSpeechWav, encodeWav, mixDub } from './lib/audio.js';
+import { decodeMedia, toSpeechBuffer, encodeWav, mixDub } from './lib/audio.js';
 import { transcribeAndTranslate } from './lib/gemini.js';
-import { fetchTts, pool } from './lib/tts.js';
+import { fetchTts } from './lib/tts.js';
+import { generateClips, placeClips } from './lib/dub.js';
 import { toSrt, downloadBlob } from './lib/srt.js';
+import { DEFAULT_SUB_STYLE } from './lib/subtitles.js';
+import SubtitlePreview from './SubtitlePreview.jsx';
 
 const load = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const loadStyle = () => { try { return { ...DEFAULT_SUB_STYLE, ...JSON.parse(load('kd_substyle', '{}')) }; } catch { return DEFAULT_SUB_STYLE; } };
 const fmt = (s) => {
   const m = Math.floor(s / 60);
   return `${m}:${(s - m * 60).toFixed(1).padStart(4, '0')}`;
@@ -31,6 +35,8 @@ export default function App() {
   const originalRef = useRef(null); // decoded AudioBuffer of the upload
 
   const [segments, setSegments] = useState([]);
+  const [issues, setIssues] = useState({}); // segment id → voice problem to show
+  const clipCache = useRef(new Map());
   const [engine, setEngine] = useState(() => load('kd_engine2', 'edge'));
   const [maleVoice, setMaleVoice] = useState(VOICES[0].id);
   const [femaleVoice, setFemaleVoice] = useState(VOICES[1].id);
@@ -41,6 +47,10 @@ export default function App() {
   const [femalePitch, setFemalePitch] = useState(0);
   const [bgVolume, setBgVolume] = useState(15);
   const [autoFit, setAutoFit] = useState(true);
+
+  const [burnSubs, setBurnSubs] = useState(() => load('kd_burn', '1') === '1');
+  const [subStyle, setSubStyle] = useState(loadStyle);
+  const patchStyle = (patch) => setSubStyle((s) => ({ ...s, ...patch }));
 
   const [busy, setBusy] = useState('');
   const [status, setStatus] = useState('');
@@ -61,6 +71,9 @@ export default function App() {
   useEffect(() => save('kd_gfemale', gFemale), [gFemale]);
   useEffect(() => save('kd_azregion', azureRegion), [azureRegion]);
 
+  useEffect(() => save('kd_burn', burnSubs ? '1' : '0'), [burnSubs]);
+  useEffect(() => save('kd_substyle', JSON.stringify(subStyle)), [subStyle]);
+
   const duration = originalRef.current?.duration || 0;
 
   function resetOutputs() {
@@ -71,7 +84,7 @@ export default function App() {
 
   async function onPick(f) {
     if (!f) return;
-    setError(''); setSegments([]); resetOutputs();
+    setError(''); setSegments([]); setIssues({}); clipCache.current.clear(); resetOutputs();
     if (fileUrl) URL.revokeObjectURL(fileUrl);
     setFile(f);
     setFileUrl(URL.createObjectURL(f));
@@ -91,12 +104,15 @@ export default function App() {
     setError(''); resetOutputs(); setBusy('translate');
     try {
       setStatus('កំពុងរៀបចំសំឡេង…');
-      const wav = await toSpeechWav(originalRef.current);
-      const segs = await transcribeAndTranslate({
-        apiKey: apiKey.trim(), model: model.trim() || DEFAULT_MODEL, fallbacks: GEMINI_MODELS, wavBlob: wav,
+      const speech = await toSpeechBuffer(originalRef.current);
+      const { segments: segs, failed, error: partError } = await transcribeAndTranslate({
+        apiKey: apiKey.trim(), model: model.trim() || DEFAULT_MODEL, fallbacks: GEMINI_MODELS, speech,
         duration: originalRef.current.duration, extra, onStatus: setStatus,
       });
       setSegments(segs.map((s, i) => ({ ...s, id: `${Date.now()}-${i}` })));
+      if (failed.length) {
+        setError(`បកប្រែមិនបានគ្រប់ទេ។ ខ្វះត្រង់៖ ${failed.map(([a, b]) => `${fmt(a)}–${fmt(b)}`).join(', ')}។ ${partError?.message || ''}`);
+      }
       setStatus(segs.length ? `បានបកប្រែ ${segs.length} ឃ្លា។ អ្នកអាចកែអត្ថបទខាងក្រោមមុនបង្កើតសំឡេង។` : 'រកមិនឃើញការនិយាយក្នុងឯកសារនេះទេ។');
     } catch (e) {
       setError(e.message || String(e)); setStatus('');
@@ -114,70 +130,90 @@ export default function App() {
   }
 
   async function onDub() {
-    const segs = segments.filter((s) => s.khmer.trim());
+    const segs = segments.filter((s) => s.khmer.trim()).sort((a, b) => a.start - b.start);
     if (!segs.length) return;
-    setError(''); resetOutputs(); setBusy('dub'); setProgress(0);
-    let done = 0;
+    setError(''); setIssues({}); resetOutputs(); setBusy('dub'); setProgress(0);
     try {
       const useGemini = engine === 'gemini';
-      const clips = await pool(segs, useGemini ? 2 : TTS_CONCURRENCY, async (s, i) => {
+      const lines = segs.map((s, i) => {
         const female = s.gender === 'female';
-        const next = segs[i + 1];
-        const slot = Math.max(0.5, (next ? next.start : duration) - s.start);
-        let buffer;
-        let playbackRate = 1;
-        if (useGemini) {
-          // Gemini has no numeric speed setting: speed is applied while mixing.
-          buffer = await decodeBytes(await geminiTts({ apiKey: apiKey.trim(), text: s.khmer, voice: female ? gFemale : gMale }));
-          playbackRate = 1 + baseRate / 100;
-          if (autoFit && buffer.duration / playbackRate > slot * 1.03) {
-            playbackRate = Math.min(1.35, buffer.duration / slot);
-          }
-        } else {
-          const voice = female ? femaleVoice : maleVoice;
-          const pitch = female ? femalePitch : malePitch;
-          const tts = (r) => fetchTts({
-            text: s.khmer, voice, rate: r, pitch, azureKey: azureKey.trim(), azureRegion,
-            endpoint: engine === 'edge' ? '/api/edge-tts' : '/api/tts',
-          });
-          let rate = baseRate;
-          buffer = await decodeBytes(await tts(rate));
-          if (autoFit && buffer.duration > slot * 1.03) {
-            // Speak faster so the line fits before the next one starts.
-            const needed = Math.ceil((buffer.duration / slot - 1) * (100 + rate)) + 3;
-            const newRate = Math.min(60, rate + needed);
-            if (newRate > rate) {
-              rate = newRate;
-              buffer = await decodeBytes(await tts(rate));
-            }
-            if (buffer.duration > slot * 1.03) playbackRate = Math.min(1.2, buffer.duration / slot);
-          }
-        }
-        done++; setProgress(done / segs.length);
-        setStatus(`កំពុងបង្កើតសំឡេង ${done}/${segs.length}…`);
-        return { start: s.start, buffer, playbackRate };
+        const text = s.khmer.trim();
+        const slot = Math.max(0.5, (segs[i + 1]?.start ?? duration) - s.start);
+        const voice = useGemini ? (female ? gFemale : gMale) : (female ? femaleVoice : maleVoice);
+        const pitch = female ? femalePitch : malePitch;
+        // Gemini has no speed or pitch setting, so those do not matter for its clips.
+        const key = JSON.stringify(useGemini ? [engine, voice, text] : [engine, voice, text, pitch, baseRate, autoFit && slot.toFixed(1)]);
+        return { id: s.id, text, slot, voice, pitch, key };
       });
+      const { clips, failed, error: ttsError } = await generateClips({
+        lines,
+        cache: clipCache.current,
+        concurrency: useGemini ? 2 : TTS_CONCURRENCY,
+        baseRate,
+        canSpeedUp: autoFit && !useGemini,
+        attempts: useGemini ? 1 : 3, // geminiTts already retries by itself
+        speak: (l, rate) => (useGemini
+          ? geminiTts({ apiKey: apiKey.trim(), text: l.text, voice: l.voice })
+          : fetchTts({
+            text: l.text, voice: l.voice, rate, pitch: l.pitch, azureKey: azureKey.trim(), azureRegion,
+            endpoint: engine === 'edge' ? '/api/edge-tts' : '/api/tts',
+          })),
+        onProgress: (n) => {
+          setProgress(n / lines.length);
+          setStatus(`កំពុងបង្កើតសំឡេង ${n}/${lines.length}…`);
+        },
+      });
+      if (!clips.size) throw ttsError;
+
       setStatus('កំពុងលាយសំឡេង…');
-      const mixed = await mixDub({ original: originalRef.current, clips, duration, bgVolume: bgVolume / 100 });
+      const placed = placeClips(
+        segs.filter((s) => clips.has(s.id)).map((s) => ({ id: s.id, start: s.start, buffer: clips.get(s.id) })),
+        { duration, fit: autoFit, speed: useGemini ? 1 + baseRate / 100 : 1, maxSpeed: useGemini ? 1.35 : 1.2 },
+      );
+      const notes = {};
+      for (const id of failed) notes[id] = 'មិនទាន់មានសំឡេង — ចុចបង្កើតសំឡេងម្តងទៀត';
+      for (const c of placed) {
+        if (c.cut) notes[c.id] = 'សំឡេងវែងហួសចុងវីដេអូ — សូមសម្រួលអត្ថបទឱ្យខ្លី';
+        else if (c.late > 1) notes[c.id] = `សំឡេងចាប់ផ្តើមយឺត ${c.late.toFixed(1)} វិនាទី — សូមសម្រួលឃ្លាមុនៗឱ្យខ្លី`;
+      }
+      setIssues(notes);
+      const mixed = await mixDub({ original: originalRef.current, clips: placed, duration, bgVolume: bgVolume / 100 });
       const blob = encodeWav(mixed);
       setMixBlob(blob); setMixUrl(URL.createObjectURL(blob));
-      setStatus('សំឡេង Dub រួចរាល់! ស្តាប់សាកល្បង ឬ Export ជាវីដេអូខាងក្រោម។');
+      const timing = Object.keys(notes).length - failed.size;
+      if (failed.size) {
+        setError(`បង្កើតបាន ${clips.size}/${lines.length} ឃ្លា។ ខ្វះ ${failed.size} ឃ្លា (មានសញ្ញា ⚠)។ ចុចបង្កើតសំឡេងម្តងទៀត ដើម្បីបង្កើតតែឃ្លាដែលខ្វះ។ ${ttsError?.message || ''}`);
+      }
+      setStatus(timing
+        ? `សំឡេង Dub រួចរាល់ តែ ${timing} ឃ្លាវែងពេក (មានសញ្ញា ⚠)។`
+        : 'សំឡេង Dub រួចរាល់! ស្តាប់សាកល្បង ឬ Export ជាវីដេអូខាងក្រោម។');
     } catch (e) {
       setError(e.message || String(e)); setStatus('');
     } finally { setBusy(''); }
   }
 
-  async function onExportVideo() {
-    if (!mixBlob || !file) return;
-    setError(''); setBusy('mux'); setProgress(0);
+  /** withDub: use the Khmer voice-over; otherwise keep the original sound and only add subtitles. */
+  async function onExportVideo(withDub) {
+    const subs = !withDub || (burnSubs && stepReady.dub);
+    if (!file || (withDub && !mixBlob)) return;
+    setError(''); setBusy(withDub ? 'mux' : 'burn'); setProgress(0);
     try {
-      const { muxVideo } = await import('./lib/mux.js');
-      const out = await muxVideo({ videoFile: file, audioBlob: mixBlob, onStatus: setStatus, onProgress: setProgress });
+      let out = file;
+      if (subs) {
+        const { burnSubtitles } = await import('./lib/burn.js');
+        out = await burnSubtitles({ videoFile: file, segments, style: subStyle, onStatus: setStatus, onProgress: setProgress });
+      }
+      if (withDub) {
+        const { muxVideo } = await import('./lib/mux.js');
+        const videoFile = subs ? new File([out], 'burned.mp4', { type: 'video/mp4' }) : file;
+        setProgress(0);
+        out = await muxVideo({ videoFile, audioBlob: mixBlob, onStatus: setStatus, onProgress: setProgress });
+      }
       outVideoBlob.current = out;
       if (outVideoUrl) URL.revokeObjectURL(outVideoUrl);
       setOutVideoUrl(URL.createObjectURL(out));
-      downloadBlob(out, `${baseName(file)}_khmer.mp4`);
-      setStatus('វីដេអូ Dub រួចរាល់ ហើយបានទាញយកហើយ!');
+      downloadBlob(out, `${baseName(file)}_khmer${withDub ? '' : '_sub'}.mp4`);
+      setStatus('វីដេអូរួចរាល់ ហើយបានទាញយកហើយ!');
     } catch (e) {
       const m = e.message || String(e);
       setError(/ffmpeg|wasm|Worker|import/i.test(m) && !/^ffmpeg បរាជ័យ/.test(m)
@@ -267,6 +303,7 @@ export default function App() {
                   <button className="icon" title="លុប" onClick={() => remove(s.id)}>✕</button>
                 </div>
                 {s.original && <p className="orig">{s.original}</p>}
+                {issues[s.id] && <p className="hint warn">⚠ {issues[s.id]}</p>}
                 <textarea rows={2} value={s.khmer} onChange={(e) => update(s.id, { khmer: e.target.value })} />
               </div>
             ))}
@@ -349,19 +386,67 @@ export default function App() {
         </section>
       )}
 
+      {segments.length > 0 && isVideo && (
+        <section className="card">
+          <h2><span className="num">5</span> អក្សររត់ក្នុងវីដេអូ (Subtitles)</h2>
+          <label className="check">
+            <input type="checkbox" checked={burnSubs} onChange={(e) => setBurnSubs(e.target.checked)} />
+            ដាក់អក្សររត់ខ្មែរជាប់ក្នុងរូបភាពវីដេអូ
+          </label>
+          {burnSubs && (
+            <>
+              <SubtitlePreview src={fileUrl} segments={segments} style={subStyle} />
+              <div className="row">
+                <label>ទីតាំង
+                  <select value={subStyle.position} onChange={(e) => patchStyle({ position: e.target.value })}>
+                    <option value="bottom">ខាងក្រោម</option>
+                    <option value="top">ខាងលើ</option>
+                  </select>
+                </label>
+                <label>រចនាប័ទ្ម
+                  <select value={subStyle.look} onChange={(e) => patchStyle({ look: e.target.value })}>
+                    <option value="outline">គែមខ្មៅ</option>
+                    <option value="box">ប្រអប់ខ្មៅ</option>
+                  </select>
+                </label>
+                <label>ពណ៌អក្សរ
+                  <select value={subStyle.color} onChange={(e) => patchStyle({ color: e.target.value })}>
+                    <option value="#ffffff">ស</option>
+                    <option value="#ffe14d">លឿង</option>
+                    <option value="#7de8ff">ខៀវខ្ចី</option>
+                  </select>
+                </label>
+              </div>
+              <label>ទំហំអក្សរ: {subStyle.size}%
+                <input type="range" min="3" max="9" step="0.5" value={subStyle.size} onChange={(e) => patchStyle({ size: Number(e.target.value) })} />
+              </label>
+              <button className="ghost" disabled={!stepReady.dub || !!busy} onClick={() => onExportVideo(false)}>
+                {busy === 'burn' ? `កំពុង Export… ${Math.round(progress * 100)}%` : '⬇ MP4 មានអក្សររត់ + សំឡេងដើម'}
+              </button>
+            </>
+          )}
+        </section>
+      )}
+
       {mixUrl && (
         <section className="card">
-          <h2><span className="num">5</span> លទ្ធផល</h2>
+          <h2><span className="num">6</span> លទ្ធផល</h2>
           <audio className="media" src={mixUrl} controls />
           <div className="inline wrap">
             {isVideo && (
-              <button className="primary" disabled={!!busy} onClick={onExportVideo}>
-                {busy === 'mux' ? `កំពុង Export… ${Math.round(progress * 100)}%` : '🎬 ទាញយកវីដេអូ MP4'}
+              <button className="primary" disabled={!!busy} onClick={() => onExportVideo(true)}>
+                {busy === 'mux' ? `កំពុង Export… ${Math.round(progress * 100)}%` : (burnSubs ? '🎬 ទាញយក MP4 (Dub + អក្សររត់)' : '🎬 ទាញយកវីដេអូ MP4')}
               </button>
             )}
             <button className="ghost" onClick={() => downloadBlob(mixBlob, `${baseName(file)}_khmer.wav`)}>⬇ សំឡេង WAV</button>
           </div>
-          {outVideoUrl && <video className="media" src={outVideoUrl} controls />}
+        </section>
+      )}
+
+      {outVideoUrl && (
+        <section className="card">
+          <h2>វីដេអូដែលបាន Export</h2>
+          <video className="media" src={outVideoUrl} controls />
         </section>
       )}
 

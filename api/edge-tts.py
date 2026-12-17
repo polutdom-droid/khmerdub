@@ -4,6 +4,7 @@
 import asyncio
 import json
 import re
+import time
 from http.server import BaseHTTPRequestHandler
 
 import edge_tts
@@ -69,7 +70,9 @@ class handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "Invalid voice"})
 
         last = None
-        for _ in range(3):
+        for attempt in range(3):
+            if attempt:
+                time.sleep(attempt)
             try:
                 audio = asyncio.run(_synth(text, voice, rate, pitch_hz))
                 self.send_response(200)

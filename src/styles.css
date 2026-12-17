@@ -83,6 +83,9 @@ button.icon:hover { color: var(--danger); }
 .media { width: 100%; border-radius: 12px; background: #000; max-height: 420px; }
 audio.media { background: transparent; }
 
+.subprev { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.subprev canvas.media { width: auto; max-width: 100%; }
+
 .hint { margin: 0; font-size: 13px; color: var(--muted); }
 .hint.warn { color: #fbbf24; }
 

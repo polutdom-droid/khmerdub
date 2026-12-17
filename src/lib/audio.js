@@ -19,16 +19,66 @@ export async function decodeBytes(arrayBuffer) {
   return ctx().decodeAudioData(arrayBuffer);
 }
 
-/** Downmix + resample to 16 kHz mono — small enough to send to Gemini. */
-export async function toSpeechWav(audioBuffer, sampleRate = 16000) {
+/** Voices come with up to a second of silence around the speech. Returns null if there is no sound at all. */
+export function trimSilence(buffer, threshold = 0.004) {
+  const sr = buffer.sampleRate;
+  const chans = Array.from({ length: buffer.numberOfChannels }, (_, c) => buffer.getChannelData(c));
+  const loud = (i) => chans.some((d) => Math.abs(d[i]) > threshold);
+  let from = 0;
+  let to = buffer.length - 1;
+  while (from <= to && !loud(from)) from++;
+  if (from > to) return null;
+  while (!loud(to)) to--;
+  from = Math.max(0, from - Math.round(0.03 * sr));
+  to = Math.min(buffer.length, to + Math.round(0.08 * sr));
+  const out = ctx().createBuffer(chans.length, to - from, sr);
+  chans.forEach((d, c) => out.copyToChannel(d.subarray(from, to), c));
+  return out;
+}
+
+/** Downmix + resample to 16 kHz mono — what Gemini listens to. */
+export async function toSpeechBuffer(audioBuffer, sampleRate = 16000) {
   const length = Math.ceil(audioBuffer.duration * sampleRate);
   const off = new OfflineAudioContext(1, length, sampleRate);
   const src = off.createBufferSource();
   src.buffer = audioBuffer;
   src.connect(off.destination);
   src.start();
-  const rendered = await off.startRendering();
-  return encodeWav(rendered);
+  return off.startRendering();
+}
+
+/** WAV of the part between two times (seconds). */
+export function sliceWav(buffer, from, to) {
+  const sr = buffer.sampleRate;
+  const data = buffer.getChannelData(0).subarray(Math.floor(from * sr), Math.ceil(to * sr));
+  return encodeWav({ numberOfChannels: 1, sampleRate: sr, length: data.length, getChannelData: () => data });
+}
+
+/** Loudness (RMS) between two times. */
+export function loudness(buffer, from, to) {
+  const sr = buffer.sampleRate;
+  const data = buffer.getChannelData(0).subarray(Math.floor(from * sr), Math.ceil(to * sr));
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) sum += data[i] * data[i];
+  return data.length ? Math.sqrt(sum / data.length) : 0;
+}
+
+/** Cut a time range into parts of at most `max` seconds, at the quietest moment so no word is split. */
+export function splitAtPauses(buffer, from, to, max, search = max / 4) {
+  const parts = [];
+  let start = from;
+  while (to - start > max) {
+    let cut = start + max;
+    let best = Infinity;
+    for (let t = start + max - search; t <= start + max - 0.3; t += 0.1) {
+      const l = loudness(buffer, t, t + 0.3);
+      if (l < best) { best = l; cut = t + 0.15; }
+    }
+    parts.push([start, cut]);
+    start = cut;
+  }
+  parts.push([start, to]);
+  return parts;
 }
 
 export function encodeWav(audioBuffer) {

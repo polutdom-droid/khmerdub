@@ -2,12 +2,16 @@
 
 Dub any video into Khmer:
 
-1. Gemini AI listens to the audio, splits it into timed lines, detects male/female speakers and translates to Khmer.
+1. Gemini AI listens to the audio in parts of up to 2 minutes (and listens again where lines seem to be missing), splits it into timed lines, detects male/female speakers and translates to Khmer.
 2. You review and edit the translation.
 3. Each line is spoken by Edge TTS (free, no key, default — `api/edge-tts.py`), Gemini TTS (needs billing) or Azure Speech (ពិសិដ្ឋ Piseth / ស្រីមុំ Sreymom, needs an Azure key), auto-sped-up to fit the timing.
+   Lines never overlap, and if some fail, pressing the button again only makes the missing ones.
 4. The voice-over is mixed over the (quieter) original audio and put back into the video in your browser (ffmpeg.wasm).
 
-Exports: dubbed **MP4**, dubbed **WAV**, Khmer **SRT** and original-language **SRT**.
+5. Khmer subtitles can be burned into the picture (size, colour, position, outline or box, with a live preview),
+   with the Khmer voice-over or with the original sound.
+
+Exports: dubbed and/or subtitled **MP4**, dubbed **WAV**, Khmer **SRT** and original-language **SRT**.
 
 ## Deploy to Vercel (free)
 
