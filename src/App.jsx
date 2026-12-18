@@ -199,7 +199,31 @@ export default function App() {
     if (!file || (withDub && !mixBlob)) return;
     setError(''); setBusy(withDub ? 'mux' : 'burn'); setProgress(0);
     try {
-      let out = file;
+      let out = null;
+      // One pass with the browser's own encoders; ffmpeg only where the browser cannot.
+      try {
+        const { exportWithBrowser } = await import('./lib/export.js');
+        const { toCues, loadSubtitleFont } = await import('./lib/subtitles.js');
+        const cues = subs ? toCues(segments) : null;
+        if (cues) await loadSubtitleFont(cues.map((c) => c.text).join(' '));
+        setStatus(withDub ? 'កំពុងបង្កើតវីដេអូ (សំឡេង Dub + អក្សររត់)…' : 'កំពុងដាក់អក្សររត់ក្នុងវីដេអូ…');
+        if (!subs || cues.length) {
+          out = await exportWithBrowser({ videoFile: file, audioBlob: withDub ? mixBlob : null, cues, style: subStyle, onProgress: setProgress });
+        }
+      } catch (e) {
+        console.warn('Browser export failed, using ffmpeg instead:', e);
+        out = null;
+      }
+      if (out) {
+        outVideoBlob.current = out;
+        if (outVideoUrl) URL.revokeObjectURL(outVideoUrl);
+        setOutVideoUrl(URL.createObjectURL(out));
+        downloadBlob(out, `${baseName(file)}_khmer${withDub ? '' : '_sub'}.mp4`);
+        setStatus('វីដេអូរួចរាល់ ហើយបានទាញយកហើយ!');
+        return;
+      }
+      setProgress(0);
+      out = file;
       if (subs) {
         const { burnSubtitles } = await import('./lib/burn.js');
         out = await burnSubtitles({ videoFile: file, segments, style: subStyle, onStatus: setStatus, onProgress: setProgress });
