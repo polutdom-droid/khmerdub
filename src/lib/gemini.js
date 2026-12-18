@@ -2,6 +2,7 @@ import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { sliceWav, sliceOpus, loudness, splitAtPauses } from './audio.js';
 import { TRANSLATE_CONCURRENCY } from '../config.js';
 import { hasForeignScript } from './script.js';
+import { alignToSpeech } from './align.js';
 
 // Given a long recording at once, Gemini tends to skip lines, so it gets short parts.
 const PART_SECONDS = 120;
@@ -301,7 +302,7 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
     const raw = await ask({
       ai, models, fast, pace, speech, from, to, label, onStatus, prompt: buildPrompt(to - from, extra, context),
     });
-    if (raw) return clean(raw, from, to);
+    if (raw) return alignToSpeech(speech, clean(raw, from, to), from, to);
     // The answer was cut off: ask again for smaller pieces.
     if (to - from < MIN_PART_SECONDS * 2) throw new Error('ចម្លើយរបស់ Gemini មិនពេញលេញ។');
     const out = [];
