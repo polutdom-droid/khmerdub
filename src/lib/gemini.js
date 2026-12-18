@@ -74,16 +74,56 @@ function isModelProblem(e) {
   return /\b(404|NOT_FOUND)\b/.test(s) || /not (found|supported)|no longer available|is not available|limited|deprecated/i.test(s);
 }
 
-// Temporary overload / rate limit → wait and retry, then try another model.
+// Temporary overload → wait and retry, then try another model.
 function isBusy(e) {
   const s = errText(e);
-  return /\b(503|500|502|504|429)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand|INTERNAL/i.test(s);
+  return /\b(503|500|502|504)\b|UNAVAILABLE|overloaded|high demand|INTERNAL/i.test(s);
+}
+
+// Too many requests for this key (free keys allow only a few per minute and per day).
+function isQuota(e) {
+  return /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(errText(e));
+}
+
+// The day's allowance is used up: waiting a minute will not help.
+function isDailyQuota(e) {
+  return /PerDay|per day|daily/i.test(errText(e));
+}
+
+// How long Gemini asks us to wait, in seconds (60 when it does not say).
+function retryDelay(e) {
+  const s = errText(e);
+  const m = s.match(/retryDelay\W+(\d+(?:\.\d+)?)s/i) || s.match(/retry in (\d+(?:\.\d+)?)\s*s/i);
+  return Math.min(120, Math.max(5, m ? Math.ceil(Number(m[1])) + 2 : 60));
+}
+
+function dailyQuotaError() {
+  const e = new Error('Gemini: API key នេះប្រើអស់ចំនួនសម្រាប់ថ្ងៃនេះហើយ (គ្រប់ model)។ សូមរង់ចាំដល់ថ្ងៃស្អែក (ប្រហែលម៉ោង 3 រសៀល ម៉ោងកម្ពុជា) ឬប្រើ API key ពីគណនី Google ផ្សេង។');
+  e.daily = true;
+  return e;
+}
+
+/**
+ * Shared by all parts: when Gemini says "too many requests", every part waits, and only one part
+ * asks at a time from then on. Models whose daily allowance is used up are skipped.
+ */
+function newPace() {
+  return { until: 0, limit: TRANSLATE_CONCURRENCY, exhausted: new Set() };
+}
+
+async function waitForPace(pace, label, onStatus) {
+  while (pace.until > Date.now()) {
+    const left = Math.ceil((pace.until - Date.now()) / 1000);
+    onStatus?.(`${label} — Gemini ឱ្យរង់ចាំ (quota) កំពុងរង់ចាំ ${left} វិនាទី រួចបន្តដោយខ្លួនឯង…`);
+    await sleep(Math.min(1000, pace.until - Date.now()));
+  }
 }
 
 function friendly(e) {
   const s = errText(e);
   if (/\b503\b|UNAVAILABLE|high demand|overloaded/i.test(s)) return new Error('Gemini រវល់ខ្លាំងនៅពេលនេះ (ម៉ូដែលទាំងអស់)។ សូមរង់ចាំ 1–2 នាទី ហើយចុចបកប្រែម្តងទៀត។');
   if (/API key not valid|API_KEY_INVALID/i.test(s)) return new Error('Gemini API key មិនត្រឹមត្រូវ។ សូមពិនិត្យ key ម្តងទៀត។');
+  if (e?.daily) return e;
   if (/\b429\b|RESOURCE_EXHAUSTED|quota/i.test(s)) return new Error('Gemini: ប្រើលើសកំណត់ (quota) ហើយ។ សូមរង់ចាំបន្តិច ឬប្តូរ model។');
   if (/\b403\b|PERMISSION_DENIED/i.test(s)) return new Error(`Gemini: គ្មានសិទ្ធិប្រើ (403)។ ${s.slice(0, 200)}`);
   if (/Failed to fetch|NetworkError/i.test(s)) return new Error('មិនអាចភ្ជាប់ទៅ Gemini បានទេ។ សូមពិនិត្យអ៊ីនធឺណិត។');
@@ -92,7 +132,7 @@ function friendly(e) {
 
 // These will fail again for every other part, so there is no point in going on.
 function isFatal(e) {
-  return /API key not valid|API_KEY_INVALID|\b403\b|PERMISSION_DENIED|Failed to fetch|NetworkError/i.test(errText(e));
+  return !!e?.daily || /API key not valid|API_KEY_INVALID|\b403\b|PERMISSION_DENIED|Failed to fetch|NetworkError/i.test(errText(e));
 }
 
 /**
@@ -109,7 +149,7 @@ function slowDown(fast, used, e) {
 }
 
 /** One request, with retries and fallback models. Returns the parsed list, or null if the answer was cut off. */
-async function ask({ ai, models, fast, speech, from, to, prompt, label, onStatus, responseSchema = schema }) {
+async function ask({ ai, models, fast, pace, speech, from, to, prompt, label, onStatus, responseSchema = schema }) {
   const audioPart = async (opus) => {
     if (!speech) return null; // a question about text only
     const blob = (opus && await sliceOpus(speech, from, to)) || sliceWav(speech, from, to);
@@ -119,7 +159,11 @@ async function ask({ ai, models, fast, speech, from, to, prompt, label, onStatus
   let audio = await audioPart(used.opus);
   let lastErr;
   for (const m of [...models]) {
+    if (pace.exhausted.has(m)) continue;
+    let waits = 0;
     for (let attempt = 0; attempt < 3; attempt++) {
+      await waitForPace(pace, label, onStatus);
+      if (pace.exhausted.has(m)) break; // another part found this model used up while we waited
       onStatus?.(
         attempt === 0
           ? `${label} — Gemini (${m}) កំពុងស្តាប់ និងបកប្រែ…`
@@ -152,6 +196,17 @@ async function ask({ ai, models, fast, speech, from, to, prompt, label, onStatus
           attempt--; // not a failure of the service
           continue;
         }
+        if (isQuota(e)) {
+          if (isDailyQuota(e) || waits >= 5) {
+            pace.exhausted.add(m); // try the next model, which has its own allowance
+            break;
+          }
+          waits++;
+          attempt--; // waiting for the allowance is not a failure of the service
+          pace.limit = 1; // ask one part at a time from now on
+          pace.until = Math.max(pace.until, Date.now() + retryDelay(e) * 1000);
+          continue;
+        }
         if (isBusy(e)) {
           if (attempt < 2) await sleep(4000 * (attempt + 1));
           continue; // retry, then move to the next model
@@ -161,6 +216,7 @@ async function ask({ ai, models, fast, speech, from, to, prompt, label, onStatus
       }
     }
   }
+  if (models.every((m) => pace.exhausted.has(m))) throw dailyQuotaError();
   throw lastErr;
 }
 
@@ -185,14 +241,14 @@ function clean(raw, from, to) {
 }
 
 /** Ask again for the lines that contain foreign letters. Lines that stay wrong are left for the user to see. */
-async function fixForeignScript(segments, { ai, models, fast, onStatus }) {
+async function fixForeignScript(segments, { ai, models, fast, pace, onStatus }) {
   for (let round = 0; round < 2; round++) {
     const bad = segments.filter((s) => hasForeignScript(s.khmer));
     for (let i = 0; i < bad.length; i += 40) {
       const batch = bad.slice(i, i + 40);
       const lines = batch.map((s, id) => ({ id, original: s.original, khmer: s.khmer }));
       const list = await ask({
-        ai, models, fast, onStatus, responseSchema: fixSchema,
+        ai, models, fast, pace, onStatus, responseSchema: fixSchema,
         label: `កំពុងកែអក្សរដែលមិនមែនខ្មែរ ${Math.min(i + 40, bad.length)}/${bad.length}`,
         prompt: `These Khmer dubbing lines wrongly contain letters of another script.
 Rewrite each one as natural spoken Khmer with the same meaning and about the same length. ${KHMER_ONLY}
@@ -233,6 +289,7 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
   const parts = splitAtPauses(speech, 0, total, PART_SECONDS);
   const segments = [];
   const fast = { opus: true, lowThinking: true };
+  const pace = newPace();
   const failed = [];
   let error;
 
@@ -242,7 +299,7 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
       .sort((a, b) => a.start - b.start).slice(-4)
       .map((s) => `${s.original} → ${s.khmer}`).join('\n');
     const raw = await ask({
-      ai, models, fast, speech, from, to, label, onStatus, prompt: buildPrompt(to - from, extra, context),
+      ai, models, fast, pace, speech, from, to, label, onStatus, prompt: buildPrompt(to - from, extra, context),
     });
     if (raw) return clean(raw, from, to);
     // The answer was cut off: ask again for smaller pieces.
@@ -255,8 +312,9 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
   let done = 0;
   let next = 0;
   let stop = false;
-  const worker = async () => {
-    while (next < parts.length) {
+  const worker = async (n) => {
+    // After a "too many requests", the extra workers stop and one goes on alone.
+    while (next < parts.length && (n < pace.limit || stop)) {
       const [from, to] = parts[next++];
       if (stop) { failed.push([from, to]); continue; }
       const label = () => `បានបកប្រែ ${done}/${parts.length} ផ្នែក`;
@@ -281,13 +339,13 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
       onStatus?.(label());
     }
   };
-  await Promise.all(Array.from({ length: Math.min(TRANSLATE_CONCURRENCY, parts.length) }, worker));
+  await Promise.all(Array.from({ length: Math.min(TRANSLATE_CONCURRENCY, parts.length) }, (_, n) => worker(n)));
   failed.sort((a, b) => a[0] - b[0]);
   segments.sort((a, b) => a.start - b.start);
   if (!segments.length && failed.length) throw error;
   if (!stop) {
     try {
-      await fixForeignScript(segments, { ai, models, fast, onStatus });
+      await fixForeignScript(segments, { ai, models, fast, pace, onStatus });
     } catch (e) { console.warn('Could not fix foreign letters:', e); }
   }
   return { segments, failed, error };
