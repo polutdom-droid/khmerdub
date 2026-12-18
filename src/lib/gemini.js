@@ -1,7 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { sliceWav, sliceOpus, loudness, splitAtPauses } from './audio.js';
 import { TRANSLATE_CONCURRENCY } from '../config.js';
-import { hasForeignScript } from './script.js';
+import { lineProblem } from './script.js';
 import { alignToSpeech } from './align.js';
 
 // Given a long recording at once, Gemini tends to skip lines, so it gets short parts.
@@ -241,28 +241,47 @@ function clean(raw, from, to) {
   });
 }
 
-/** Ask again for the lines that contain foreign letters. Lines that stay wrong are left for the user to see. */
-async function fixForeignScript(segments, { ai, models, fast, pace, onStatus }) {
-  for (let round = 0; round < 2; round++) {
-    const bad = segments.filter((s) => hasForeignScript(s.khmer));
-    for (let i = 0; i < bad.length; i += 40) {
-      const batch = bad.slice(i, i + 40);
+/**
+ * Ask again for lines that are empty, untranslated or contain foreign letters. Bigger batches first, then a
+ * few at a time for the stubborn ones. Lines that stay wrong are left for the user to see.
+ */
+async function fixLines(segments, { ai, models, fast, pace, extra, onStatus }) {
+  for (const size of [40, 40, 5]) {
+    const bad = segments.filter((s) => lineProblem(s));
+    if (!bad.length) return;
+    for (let i = 0; i < bad.length; i += size) {
+      const batch = bad.slice(i, i + size);
       const lines = batch.map((s, id) => ({ id, original: s.original, khmer: s.khmer }));
       const list = await ask({
         ai, models, fast, pace, onStatus, responseSchema: fixSchema,
-        label: `កំពុងកែអក្សរដែលមិនមែនខ្មែរ ${Math.min(i + 40, bad.length)}/${bad.length}`,
-        prompt: `These Khmer dubbing lines wrongly contain letters of another script.
-Rewrite each one as natural spoken Khmer with the same meaning and about the same length. ${KHMER_ONLY}
+        label: `កំពុងកែឃ្លាដែលមិនទាន់ត្រឹមត្រូវ ${Math.min(i + size, bad.length)}/${bad.length}`,
+        prompt: `These are lines of a Khmer dub. Each "khmer" is wrong: empty, not translated, or it contains
+letters of another script (Thai, Chinese, …). Using "original" (the spoken line) and "khmer", write each line
+as natural spoken Khmer for voice-over, with the same meaning and about the same length. ${KHMER_ONLY}
+Use Khmer punctuation (។ ?), not Chinese punctuation.${extra ? `\nExtra instructions from the user: ${extra}` : ''}
 Return a JSON array with the same ids.
 
 ${JSON.stringify(lines)}`,
       });
       for (const r of list || []) {
         const text = String(r.khmer || '').trim();
-        if (batch[r.id] && text && !hasForeignScript(text)) batch[r.id].khmer = text;
+        if (batch[r.id] && !lineProblem({ khmer: text, original: batch[r.id].original }) && text) batch[r.id].khmer = text;
       }
     }
   }
+}
+
+/** For the "fix" button: returns a copy of the lines with the bad ones fixed where Gemini could. */
+export async function fixKhmerLines({ apiKey, model, fallbacks = [], segments, extra, onStatus }) {
+  if (!apiKey) throw new Error('សូមបញ្ចូល Gemini API key ជាមុនសិន។');
+  const ai = new GoogleGenAI({ apiKey });
+  const copy = segments.map((s) => ({ ...s }));
+  try {
+    await fixLines(copy, { ai, models: [...new Set([model, ...fallbacks])], fast: { opus: true, lowThinking: true }, pace: newPace(), extra, onStatus });
+  } catch (e) {
+    throw friendly(e);
+  }
+  return copy;
 }
 
 /** Stretches with sound but without any line. */
@@ -281,13 +300,16 @@ function findGaps(buffer, segments, from, to) {
 /**
  * speech: mono AudioBuffer. Returns { segments, failed } where failed lists the [from, to] parts
  * that could not be translated, with the reason in `error`.
+ * only: translate just these [from, to] ranges (the parts that failed last time) instead of everything.
  */
-export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], speech, duration, extra, onStatus }) {
+export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], speech, duration, extra, onStatus, only }) {
   if (!apiKey) throw new Error('សូមបញ្ចូល Gemini API key ជាមុនសិន។');
   const ai = new GoogleGenAI({ apiKey });
   const models = [...new Set([model, ...fallbacks])];
   const total = Math.min(duration, speech.duration);
-  const parts = splitAtPauses(speech, 0, total, PART_SECONDS);
+  const parts = only?.length
+    ? only.flatMap(([a, b]) => splitAtPauses(speech, Math.max(0, a), Math.min(total, b), PART_SECONDS)).filter(([a, b]) => b - a > 0.3)
+    : splitAtPauses(speech, 0, total, PART_SECONDS);
   const segments = [];
   const fast = { opus: true, lowThinking: true };
   const pace = newPace();
@@ -346,8 +368,8 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
   if (!segments.length && failed.length) throw error;
   if (!stop) {
     try {
-      await fixForeignScript(segments, { ai, models, fast, pace, onStatus });
-    } catch (e) { console.warn('Could not fix foreign letters:', e); }
+      await fixLines(segments, { ai, models, fast, pace, extra, onStatus });
+    } catch (e) { console.warn('Could not fix some lines:', e); }
   }
   return { segments, failed, error };
 }

@@ -1,5 +1,5 @@
 // Burned-in subtitles: the text is drawn by the browser (correct Khmer shaping) on a canvas.
-import { SUBTITLE_FONT } from '../config.js';
+import { SUBTITLE_FONT, SUBTITLE_FONT_CSS } from '../config.js';
 
 export const DEFAULT_SUB_STYLE = { size: 5, position: 'bottom', color: '#ffffff', look: 'outline' };
 
@@ -18,8 +18,24 @@ export function toCues(segments) {
 }
 
 /** Web fonts load lazily, and a canvas does not wait for them. */
+let stylesheet;
+function addStylesheet() {
+  stylesheet ||= new Promise((resolve) => {
+    if (typeof document === 'undefined' || !SUBTITLE_FONT_CSS) return resolve();
+    const link = document.createElement('link');
+    link.rel = 'stylesheet';
+    link.href = SUBTITLE_FONT_CSS;
+    link.onload = link.onerror = () => resolve();
+    document.head.appendChild(link);
+  });
+  return stylesheet;
+}
+
 export async function loadSubtitleFont(text) {
-  try { await document.fonts.load(fontOf(40), text || 'ក'); } catch { /* a system Khmer font is used */ }
+  try {
+    await addStylesheet();
+    await document.fonts.load(fontOf(40), text || 'ក');
+  } catch { /* a system Khmer font is used */ }
 }
 
 // Khmer has no spaces between words, so line breaks need a word segmenter.

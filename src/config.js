@@ -35,5 +35,7 @@ export const GEMINI_VOICES = [
   { id: 'Sulafat', label: 'Sulafat — (កក់ក្តៅ)', gender: 'any' },
 ];
 
-// Font for subtitles burned into the video (must also be loaded in index.html).
-export const SUBTITLE_FONT = 'Kantumruy Pro';
+// Font for subtitles burned into the video, and the Google Fonts stylesheet it comes from
+// (loaded when subtitles are first drawn).
+export const SUBTITLE_FONT = 'Siemreap';
+export const SUBTITLE_FONT_CSS = 'https://fonts.googleapis.com/css2?family=Siemreap&display=swap';

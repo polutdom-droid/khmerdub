@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { APP_NAME, APP_TAGLINE, VOICES, GEMINI_MODELS, DEFAULT_MODEL, TTS_CONCURRENCY, AZURE_REGIONS, GEMINI_VOICES } from './config.js';
 import { geminiTts } from './lib/geminiTts.js';
 import { decodeMedia, toSpeechBuffer, encodeWav, mixDub } from './lib/audio.js';
-import { transcribeAndTranslate } from './lib/gemini.js';
+import { transcribeAndTranslate, fixKhmerLines } from './lib/gemini.js';
 import { fetchTts } from './lib/tts.js';
-import { hasForeignScript, isSpeakable } from './lib/script.js';
+import { lineProblem, PROBLEM_TEXT, isSpeakable } from './lib/script.js';
 import { generateClips, placeClips } from './lib/dub.js';
 import { toSrt, downloadBlob } from './lib/srt.js';
 import { DEFAULT_SUB_STYLE } from './lib/subtitles.js';
@@ -59,6 +59,7 @@ export default function App() {
   const [progress, setProgress] = useState(0);
 
   const [mixBlob, setMixBlob] = useState(null);
+  const [missing, setMissing] = useState([]); // [from, to] parts the last translation could not do
   const [mixUrl, setMixUrl] = useState('');
   const [outVideoUrl, setOutVideoUrl] = useState('');
   const outVideoBlob = useRef(null);
@@ -85,7 +86,7 @@ export default function App() {
 
   async function onPick(f) {
     if (!f) return;
-    setError(''); setSegments([]); setIssues({}); clipCache.current.clear(); resetOutputs();
+    setError(''); setSegments([]); setMissing([]); setIssues({}); clipCache.current.clear(); resetOutputs();
     if (fileUrl) URL.revokeObjectURL(fileUrl);
     setFile(f);
     setFileUrl(URL.createObjectURL(f));
@@ -100,21 +101,44 @@ export default function App() {
     } finally { setBusy(''); }
   }
 
-  async function onTranslate() {
+  async function onFixLines() {
+    setError(''); setBusy('fix');
+    try {
+      const fixed = await fixKhmerLines({
+        apiKey: apiKey.trim(), model: model.trim() || DEFAULT_MODEL, fallbacks: GEMINI_MODELS,
+        segments, extra, onStatus: setStatus,
+      });
+      const byId = new Map(fixed.map((s) => [s.id, s.khmer]));
+      // Lines edited by the user in the meantime keep the user's text.
+      setSegments((ss) => ss.map((s) => (lineProblem(s) && byId.has(s.id) ? { ...s, khmer: byId.get(s.id) } : s)));
+      const left = fixed.filter((s) => lineProblem(s)).length;
+      setStatus(left ? `នៅសល់ ${left} ឃ្លាដែលកែមិនបាន (មានសញ្ញា ⚠) — សូមកែដោយដៃ ឬចុចម្តងទៀត។` : 'បានកែគ្រប់ឃ្លារួចហើយ!');
+    } catch (e) {
+      setError(e.message || String(e)); setStatus('');
+    } finally { setBusy(''); }
+  }
+
+  const badLines = useMemo(() => segments.filter((s) => lineProblem(s)).length, [segments]);
+
+  // onlyMissing: translate just the parts that failed last time, and keep the lines already there.
+  async function onTranslate(onlyMissing = false) {
     if (!originalRef.current) return;
+    const only = onlyMissing === true ? missing : null;
     setError(''); resetOutputs(); setBusy('translate');
     try {
       setStatus('កំពុងរៀបចំសំឡេង…');
       const speech = await toSpeechBuffer(originalRef.current);
       const { segments: segs, failed, error: partError } = await transcribeAndTranslate({
         apiKey: apiKey.trim(), model: model.trim() || DEFAULT_MODEL, fallbacks: GEMINI_MODELS, speech,
-        duration: originalRef.current.duration, extra, onStatus: setStatus,
+        duration: originalRef.current.duration, extra, onStatus: setStatus, only,
       });
-      setSegments(segs.map((s, i) => ({ ...s, id: `${Date.now()}-${i}` })));
+      const fresh = segs.map((s, i) => ({ ...s, id: `${Date.now()}-${i}` }));
+      setSegments((old) => (only ? [...old, ...fresh].sort((a, b) => a.start - b.start) : fresh));
+      setMissing(failed);
       if (failed.length) {
         setError(`បកប្រែមិនបានគ្រប់ទេ។ ខ្វះត្រង់៖ ${failed.map(([a, b]) => `${fmt(a)}–${fmt(b)}`).join(', ')}។ ${partError?.message || ''}`);
       }
-      setStatus(segs.length ? `បានបកប្រែ ${segs.length} ឃ្លា។ អ្នកអាចកែអត្ថបទខាងក្រោមមុនបង្កើតសំឡេង។` : 'រកមិនឃើញការនិយាយក្នុងឯកសារនេះទេ។');
+      setStatus(only ? `បានបន្ថែម ${segs.length} ឃ្លា${failed.length ? '' : ' — បកប្រែគ្រប់ហើយ!'}` : segs.length ? `បានបកប្រែ ${segs.length} ឃ្លា។ អ្នកអាចកែអត្ថបទខាងក្រោមមុនបង្កើតសំឡេង។` : 'រកមិនឃើញការនិយាយក្នុងឯកសារនេះទេ។');
     } catch (e) {
       setError(e.message || String(e)); setStatus('');
     } finally { setBusy(''); }
@@ -299,9 +323,14 @@ export default function App() {
         <label className="block">ការណែនាំបន្ថែមសម្រាប់ការបកប្រែ (ស្រេចចិត្ត)
           <input value={extra} onChange={(e) => setExtra(e.target.value)} placeholder="ឧ. ប្រើភាសាកម្រិតផ្លូវការ, ហៅតួអង្គថា 'បង'…" />
         </label>
-        <button className="primary" disabled={!stepReady.translate || !!busy} onClick={onTranslate}>
+        <button className="primary" disabled={!stepReady.translate || !!busy} onClick={() => onTranslate(false)}>
           {busy === 'translate' ? 'កំពុងបកប្រែ…' : '2 · បកប្រែជាខ្មែរ'}
         </button>
+        {missing.length > 0 && segments.length > 0 && (
+          <button className="ghost" disabled={!stepReady.translate || !!busy} onClick={() => onTranslate(true)}>
+            🔁 បកប្រែតែផ្នែកដែលខ្វះ ({missing.length}) — មិនបាត់ឃ្លាដែលមានរួច
+          </button>
+        )}
         {!apiKey.trim() && file && <p className="hint warn">សូមបញ្ចូល Gemini API key ខាងលើ។</p>}
       </section>
 
@@ -310,6 +339,11 @@ export default function App() {
           <div className="head">
             <h2><span className="num">3</span> ពិនិត្យ និងកែការបកប្រែ ({segments.length})</h2>
             <div className="inline">
+              {badLines > 0 && (
+                <button className="ghost" disabled={!!busy || !apiKey.trim()} onClick={onFixLines} title="ឱ្យ Gemini បកប្រែឃ្លាដែលមានសញ្ញា ⚠ ម្តងទៀត">
+                  {busy === 'fix' ? 'កំពុងកែ…' : `🔧 កែឃ្លាដែលខុស (${badLines})`}
+                </button>
+              )}
               <button className="ghost" onClick={() => downloadBlob(new Blob([toSrt(segments)], { type: 'text/plain' }), `${baseName(file)}_khmer.srt`)}>⬇ SRT ខ្មែរ</button>
               <button className="ghost" onClick={() => downloadBlob(new Blob([toSrt(segments, 'original')], { type: 'text/plain' }), `${baseName(file)}_original.srt`)}>⬇ SRT ដើម</button>
             </div>
@@ -328,7 +362,7 @@ export default function App() {
                   <button className="icon" title="លុប" onClick={() => remove(s.id)}>✕</button>
                 </div>
                 {s.original && <p className="orig">{s.original}</p>}
-                {hasForeignScript(s.khmer) && <p className="hint warn">⚠ មានអក្សរមិនមែនខ្មែរ — សូមសរសេរជាខ្មែរ</p>}
+                {lineProblem(s) && <p className="hint warn">⚠ {PROBLEM_TEXT[lineProblem(s)]} — ចុច «🔧 កែឃ្លាដែលខុស» ឬសរសេរជាខ្មែរដោយដៃ</p>}
                 {issues[s.id] && <p className="hint warn">⚠ {issues[s.id]}</p>}
                 <textarea rows={2} value={s.khmer} onChange={(e) => update(s.id, { khmer: e.target.value })} />
               </div>
@@ -447,7 +481,7 @@ export default function App() {
                 <input type="range" min="3" max="9" step="0.5" value={subStyle.size} onChange={(e) => patchStyle({ size: Number(e.target.value) })} />
               </label>
               <button className="ghost" disabled={!stepReady.dub || !!busy} onClick={() => onExportVideo(false)}>
-                {busy === 'burn' ? `កំពុង Export… ${Math.round(progress * 100)}%` : '⬇ MP4 មានអក្សររត់ + សំឡេងដើម'}
+                {busy === 'burn' ? `កំពុង Export… ${Math.round(progress * 100)}%` : '⬇ MP4 អក្សររត់ + សំឡេងដើម (គ្មានសំឡេងខ្មែរ)'}
               </button>
             </>
           )}
