@@ -1,5 +1,6 @@
 // Voice generation for all lines, and placing them on the timeline without overlaps.
 import { decodeBytes, trimSilence } from './audio.js';
+import { isNetworkError, waitForInternet } from './net.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const GIVE_UP_AFTER = 5; // failures in a row: the service is down or the quota is used up
@@ -13,7 +14,7 @@ const isFatal = (e) => /\bkey\b|billing|PERMISSION_DENIED|HTTP 40[1345]\b/i.test
  * Finished clips stay in `cache` (a Map), so a second run only asks for what failed or changed.
  * Returns { clips: Map id → AudioBuffer, failed: Set of ids, error }.
  */
-export async function generateClips({ lines, speak, cache, concurrency, baseRate, canSpeedUp, attempts = 3, onProgress, waits = [1500, 4000] }) {
+export async function generateClips({ lines, speak, cache, concurrency, baseRate, canSpeedUp, attempts = 3, onProgress, onStatus, waits = [1500, 4000] }) {
   const clips = new Map();
   const failed = new Set();
   let error;
@@ -35,13 +36,21 @@ export async function generateClips({ lines, speak, cache, concurrency, baseRate
     return canSpeedUp && s?.n >= 3 ? fitRate(line, (line.text.length * s.seconds) / s.chars) : baseRate;
   };
 
+  let offline = 0; // shared: all lines wait for the same connection
   const request = async (line, rate) => {
     for (let attempt = 0; ; attempt++) {
       try {
         const buffer = trimSilence(await decodeBytes(await speak(line, rate)));
         if (!buffer) throw new Error('សំឡេងទទេ');
+        offline = 0;
         return buffer;
       } catch (e) {
+        // No internet: wait for it (up to about an hour) and ask again; this is not the line's fault.
+        if (!stop && isNetworkError(e) && offline < 120 * concurrency) {
+          await waitForInternet(offline++, onStatus);
+          attempt--;
+          continue;
+        }
         if (stop || isFatal(e) || attempt >= attempts - 1) throw e;
         await sleep(waits[Math.min(attempt, waits.length - 1)]);
       }

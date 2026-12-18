@@ -3,6 +3,7 @@ import { sliceWav, sliceOpus, loudness, splitAtPauses } from './audio.js';
 import { TRANSLATE_CONCURRENCY } from '../config.js';
 import { lineProblem } from './script.js';
 import { alignToSpeech } from './align.js';
+import { isNetworkError, waitForInternet } from './net.js';
 
 // Given a long recording at once, Gemini tends to skip lines, so it gets short parts.
 const PART_SECONDS = 120;
@@ -133,7 +134,7 @@ function friendly(e) {
 
 // These will fail again for every other part, so there is no point in going on.
 function isFatal(e) {
-  return !!e?.daily || /API key not valid|API_KEY_INVALID|\b403\b|PERMISSION_DENIED|Failed to fetch|NetworkError/i.test(errText(e));
+  return !!e?.daily || /API key not valid|API_KEY_INVALID|\b403\b|PERMISSION_DENIED/i.test(errText(e));
 }
 
 /**
@@ -162,6 +163,7 @@ async function ask({ ai, models, fast, pace, speech, from, to, prompt, label, on
   for (const m of [...models]) {
     if (pace.exhausted.has(m)) continue;
     let waits = 0;
+    let offline = 0;
     for (let attempt = 0; attempt < 3; attempt++) {
       await waitForPace(pace, label, onStatus);
       if (pace.exhausted.has(m)) break; // another part found this model used up while we waited
@@ -191,6 +193,12 @@ async function ask({ ai, models, fast, pace, speech, from, to, prompt, label, on
         } catch { return null; }
       } catch (e) {
         lastErr = e;
+        // No internet: wait for it (up to about an hour), then ask again. Nothing done so far is lost.
+        if (isNetworkError(e) && offline < 120) {
+          await waitForInternet(offline++, (t) => onStatus?.(`${label} — ${t}`));
+          attempt--;
+          continue;
+        }
         if (slowDown(fast, used, e)) {
           if (used.opus !== fast.opus) audio = await audioPart(fast.opus);
           used = { ...fast };
@@ -301,8 +309,9 @@ function findGaps(buffer, segments, from, to) {
  * speech: mono AudioBuffer. Returns { segments, failed } where failed lists the [from, to] parts
  * that could not be translated, with the reason in `error`.
  * only: translate just these [from, to] ranges (the parts that failed last time) instead of everything.
+ * onPart(lines, [from, to]): called as soon as each part is finished, so it can be saved right away.
  */
-export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], speech, duration, extra, onStatus, only }) {
+export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], speech, duration, extra, onStatus, only, onPart }) {
   if (!apiKey) throw new Error('សូមបញ្ចូល Gemini API key ជាមុនសិន។');
   const ai = new GoogleGenAI({ apiKey });
   const models = [...new Set([model, ...fallbacks])];
@@ -343,16 +352,20 @@ export async function transcribeAndTranslate({ apiKey, model, fallbacks = [], sp
       const label = () => `បានបកប្រែ ${done}/${parts.length} ផ្នែក`;
       try {
         const found = await translate(from, to, label());
-        segments.push(...found);
+        const lines = [...found];
+        const gapsFailed = [];
         for (const [a, b] of findGaps(speech, found, from, to)) {
           try {
-            segments.push(...await translate(a, b, `${label()} (ពិនិត្យកន្លែងបាត់)`));
+            lines.push(...await translate(a, b, `${label()} (ពិនិត្យកន្លែងបាត់)`));
           } catch (e) {
             error = friendly(e);
-            failed.push([a, b]);
+            gapsFailed.push([a, b]);
             if (isFatal(e)) { stop = true; break; }
           }
         }
+        segments.push(...lines);
+        failed.push(...gapsFailed);
+        try { await onPart?.(lines, [from, to], gapsFailed); } catch (e) { console.warn(e); }
       } catch (e) {
         error = friendly(e);
         failed.push([from, to]);

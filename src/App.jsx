@@ -9,6 +9,18 @@ import { generateClips, placeClips } from './lib/dub.js';
 import { toSrt, downloadBlob } from './lib/srt.js';
 import { DEFAULT_SUB_STYLE } from './lib/subtitles.js';
 import SubtitlePreview from './SubtitlePreview.jsx';
+import { loadProject, saveProject, updateProject, clearClips, loadClip, saveClip } from './lib/store.js';
+
+/** Time ranges left in `ranges` once `cut` is taken out. */
+function subtract(ranges, [a, b]) {
+  const out = [];
+  for (const [x, y] of ranges) {
+    if (b <= x || a >= y) { out.push([x, y]); continue; }
+    if (a - x > 0.3) out.push([x, a]);
+    if (y - b > 0.3) out.push([b, y]);
+  }
+  return out;
+}
 
 const load = (k, d) => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
 const save = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -78,15 +90,39 @@ export default function App() {
 
   const duration = originalRef.current?.duration || 0;
 
+  // Open the last project again after a refresh, a closed tab or a crash.
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (restoredRef.current) return;
+    restoredRef.current = true;
+    loadProject().then((p) => {
+      if (!p?.file) return;
+      const file = p.file instanceof File ? p.file : new File([p.file], p.name || 'video', { type: p.file.type });
+      const segments = (p.segments || []).map((s, i) => ({ ...s, id: s.id || `r${i}` }));
+      onPick(file, { segments, missing: p.missing || [] });
+    });
+  }, []);
+
+  // Keep edits too (not while translating: then each finished part is saved as it comes).
+  useEffect(() => {
+    if (!file || busy === 'translate' || busy === 'decode') return;
+    const t = setTimeout(() => updateProject({ segments, missing }), 500);
+    return () => clearTimeout(t);
+  }, [segments, missing, busy, file]);
+
   function resetOutputs() {
     if (mixUrl) URL.revokeObjectURL(mixUrl);
     if (outVideoUrl) URL.revokeObjectURL(outVideoUrl);
     setMixBlob(null); setMixUrl(''); setOutVideoUrl(''); outVideoBlob.current = null;
   }
 
-  async function onPick(f) {
+  async function onPick(f, restored = null) {
     if (!f) return;
-    setError(''); setSegments([]); setMissing([]); setIssues({}); clipCache.current.clear(); resetOutputs();
+    setError(''); setSegments(restored?.segments || []); setMissing(restored?.missing || []); setIssues({}); clipCache.current.clear(); resetOutputs();
+    if (!restored) {
+      saveProject({ file: f, name: f.name, segments: [], missing: [], saved: Date.now() });
+      clearClips();
+    }
     if (fileUrl) URL.revokeObjectURL(fileUrl);
     setFile(f);
     setFileUrl(URL.createObjectURL(f));
@@ -94,7 +130,9 @@ export default function App() {
     setBusy('decode'); setStatus('កំពុងអានសំឡេងពីឯកសារ…');
     try {
       originalRef.current = await decodeMedia(f);
-      setStatus(`រួចរាល់ — រយៈពេល ${fmt(originalRef.current.duration)}`);
+      setStatus(restored
+        ? `✓ បានបន្តការងារពីមុន (${restored.segments.length} ឃ្លា)${restored.missing.length ? ' — ចុច «🔁 បកប្រែតែផ្នែកដែលខ្វះ» ដើម្បីបន្តបកប្រែ' : ''}`
+        : `រួចរាល់ — រយៈពេល ${fmt(originalRef.current.duration)}`);
     } catch (e) {
       originalRef.current = null;
       setError(e.message); setStatus('');
@@ -124,6 +162,10 @@ export default function App() {
   async function onTranslate(onlyMissing = false) {
     if (!originalRef.current) return;
     const only = onlyMissing === true ? missing : null;
+    // What is saved while this runs: the lines so far, and what is still left to translate.
+    let kept = only ? segments.map(({ id, ...s }) => s) : [];
+    let left = only ? missing : [[0, originalRef.current.duration]];
+    await updateProject({ segments: kept, missing: left });
     setError(''); resetOutputs(); setBusy('translate');
     try {
       setStatus('កំពុងរៀបចំសំឡេង…');
@@ -131,10 +173,16 @@ export default function App() {
       const { segments: segs, failed, error: partError } = await transcribeAndTranslate({
         apiKey: apiKey.trim(), model: model.trim() || DEFAULT_MODEL, fallbacks: GEMINI_MODELS, speech,
         duration: originalRef.current.duration, extra, onStatus: setStatus, only,
+        onPart: (lines, range, gapsFailed) => {
+          kept = [...kept, ...lines].sort((a, b) => a.start - b.start);
+          left = [...subtract(left, range), ...gapsFailed].sort((a, b) => a[0] - b[0]);
+          return updateProject({ segments: kept, missing: left });
+        },
       });
       const fresh = segs.map((s, i) => ({ ...s, id: `${Date.now()}-${i}` }));
       setSegments((old) => (only ? [...old, ...fresh].sort((a, b) => a.start - b.start) : fresh));
       setMissing(failed);
+      await updateProject({ segments: only ? [...segments, ...fresh] : fresh, missing: failed });
       if (failed.length) {
         setError(`បកប្រែមិនបានគ្រប់ទេ។ ខ្វះត្រង់៖ ${failed.map(([a, b]) => `${fmt(a)}–${fmt(b)}`).join(', ')}។ ${partError?.message || ''}`);
       }
@@ -177,12 +225,21 @@ export default function App() {
         baseRate,
         canSpeedUp: autoFit && !useGemini,
         attempts: useGemini ? 1 : 3, // geminiTts already retries by itself
-        speak: (l, rate) => (useGemini
-          ? geminiTts({ apiKey: apiKey.trim(), text: l.text, voice: l.voice })
-          : fetchTts({
-            text: l.text, voice: l.voice, rate, pitch: l.pitch, azureKey: azureKey.trim(), azureRegion,
-            endpoint: engine === 'edge' ? '/api/edge-tts' : '/api/tts',
-          })),
+        onStatus: setStatus,
+        // Every clip is kept in the browser, so after a refresh only the missing ones are made again.
+        speak: async (l, rate) => {
+          const id = JSON.stringify([l.key, useGemini ? 0 : rate]);
+          const old = await loadClip(id);
+          if (old) return old.slice(0);
+          const bytes = await (useGemini
+            ? geminiTts({ apiKey: apiKey.trim(), text: l.text, voice: l.voice })
+            : fetchTts({
+              text: l.text, voice: l.voice, rate, pitch: l.pitch, azureKey: azureKey.trim(), azureRegion,
+              endpoint: engine === 'edge' ? '/api/edge-tts' : '/api/tts',
+            }));
+          await saveClip(id, bytes.slice(0));
+          return bytes;
+        },
         onProgress: (n) => {
           setProgress(n / lines.length);
           setStatus(`កំពុងបង្កើតសំឡេង ${n}/${lines.length}…`);
@@ -326,7 +383,7 @@ export default function App() {
         <button className="primary" disabled={!stepReady.translate || !!busy} onClick={() => onTranslate(false)}>
           {busy === 'translate' ? 'កំពុងបកប្រែ…' : '2 · បកប្រែជាខ្មែរ'}
         </button>
-        {missing.length > 0 && segments.length > 0 && (
+        {missing.length > 0 && (
           <button className="ghost" disabled={!stepReady.translate || !!busy} onClick={() => onTranslate(true)}>
             🔁 បកប្រែតែផ្នែកដែលខ្វះ ({missing.length}) — មិនបាត់ឃ្លាដែលមានរួច
           </button>

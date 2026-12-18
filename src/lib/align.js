@@ -133,5 +133,6 @@ export function alignToSpeech(buffer, segments, from, to) {
     if (end <= start) { start = seg.start; end = seg.end; }
     out.push({ ...seg, start, end });
   }
-  return out;
+  // Hundredths of a second are plenty, and easier to read and edit.
+  return out.map((s) => ({ ...s, start: Math.round(s.start * 100) / 100, end: Math.round(s.end * 100) / 100 }));
 }
