@@ -11,7 +11,7 @@ export async function exportWithBrowser({ videoFile, audioBlob, cues, style, onP
   if (typeof VideoEncoder === 'undefined' || typeof AudioEncoder === 'undefined') return null;
   const {
     Input, Output, BlobSource, BufferTarget, Mp4OutputFormat, ALL_FORMATS, QUALITY_HIGH,
-    EncodedPacketSink, EncodedVideoPacketSource, VideoSampleSink, CanvasSource,
+    EncodedPacketSink, EncodedVideoPacketSource, EncodedAudioPacketSource, VideoSampleSink, CanvasSource,
     AudioSampleSink, AudioSampleSource, canEncodeAudio, canEncodeVideo,
   } = await import('mediabunny');
 
@@ -25,12 +25,20 @@ export async function exportWithBrowser({ videoFile, audioBlob, cues, style, onP
   const format = new Mp4OutputFormat({ fastStart: 'in-memory' });
   const output = new Output({ format, target: new BufferTarget() });
 
-  // Sound: the dubbed WAV, encoded as AAC (plays everywhere).
+  // Sound: the dubbed WAV, or else the video's own sound. Copied when MP4 can hold it as it is,
+  // otherwise encoded as AAC (plays everywhere).
   let audio = null;
-  if (audioBlob) {
-    const aInput = new Input({ source: new BlobSource(audioBlob), formats: ALL_FORMATS });
-    const aTrack = await aInput.getPrimaryAudioTrack();
-    if (!aTrack) return null;
+  const aTrack = audioBlob
+    ? await new Input({ source: new BlobSource(audioBlob), formats: ALL_FORMATS }).getPrimaryAudioTrack()
+    : await video.getPrimaryAudioTrack();
+  if (audioBlob && !aTrack) return null;
+  const aCodec = aTrack && await aTrack.getCodec();
+  // Only AAC and MP3 play everywhere (QuickTime, phones); others (Opus, PCM…) are encoded again.
+  if (aTrack && !audioBlob && ['aac', 'mp3'].includes(aCodec)) {
+    audio = { track: aTrack, copy: true, source: new EncodedAudioPacketSource(aCodec) };
+    output.addAudioTrack(audio.source);
+  } else if (aTrack) {
+    if (!(await aTrack.canDecode().catch(() => false))) return null;
     const opts = { numberOfChannels: await aTrack.getNumberOfChannels(), sampleRate: await aTrack.getSampleRate(), bitrate: 192000 };
     if (!(await canEncodeAudio('aac', opts))) return null;
     audio = { track: aTrack, source: new AudioSampleSource({ codec: 'aac', bitrate: 192000 }) };
@@ -87,6 +95,17 @@ export async function exportWithBrowser({ videoFile, audioBlob, cues, style, onP
 
   const writeAudio = async () => {
     if (!audio) return;
+    if (audio.copy) {
+      const decoderConfig = await audio.track.getDecoderConfig();
+      let first = true;
+      for await (const packet of new EncodedPacketSink(audio.track).packets()) {
+        if (packet.timestamp >= duration) break;
+        await audio.source.add(packet, first ? { decoderConfig } : undefined);
+        first = false;
+      }
+      audio.source.close();
+      return;
+    }
     // The soundtrack ends with the picture (like ffmpeg's -shortest).
     for await (const sample of new AudioSampleSink(audio.track).samples(0, duration)) {
       await audio.source.add(sample);
