@@ -18,6 +18,19 @@ async function load(onStatus) {
   return f;
 }
 
+/** Only the sound: WAV → AAC in an MP4 container. */
+export async function wavToAac(wav, onStatus) {
+  const f = await load(onStatus);
+  onStatus?.('កំពុងរៀបចំសំឡេង…');
+  try {
+    await f.writeFile('in.wav', await fetchFile(wav));
+    if (await f.exec(['-i', 'in.wav', '-c:a', 'aac', '-b:a', '128k', 'sound.mp4']) !== 0) throw new Error('ffmpeg បរាជ័យ (សំឡេង)។');
+    return new Blob([(await f.readFile('sound.mp4')).buffer], { type: 'audio/mp4' });
+  } finally {
+    for (const n of ['in.wav', 'sound.mp4']) f.deleteFile(n).catch(() => {});
+  }
+}
+
 export async function muxVideo({ videoFile, audioBlob, onStatus, onProgress }) {
   const f = await load(onStatus);
   const ext = (videoFile.name.split('.').pop() || 'mp4').toLowerCase();

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { APP_NAME, APP_TAGLINE, VOICES, GEMINI_MODELS, DEFAULT_MODEL, TTS_CONCURRENCY, AZURE_REGIONS, GEMINI_VOICES } from './config.js';
 import { geminiTts } from './lib/geminiTts.js';
-import { decodeMedia, toSpeechBuffer, encodeWav, mixDub } from './lib/audio.js';
+import { decodeMedia, toSpeechBuffer, mixDub } from './lib/audio.js';
 import { transcribeAndTranslate, fixKhmerLines } from './lib/gemini.js';
 import { fetchTts } from './lib/tts.js';
 import { lineProblem, PROBLEM_TEXT, isSpeakable } from './lib/script.js';
@@ -10,6 +10,7 @@ import { toSrt, downloadBlob } from './lib/srt.js';
 import { DEFAULT_SUB_STYLE } from './lib/subtitles.js';
 import SubtitlePreview from './SubtitlePreview.jsx';
 import { loadProject, saveProject, updateProject, clearClips, loadClip, saveClip } from './lib/store.js';
+import { isPhone, isInAppBrowser, keepAwake, canShareFile } from './lib/device.js';
 
 /** Time ranges left in `ranges` once `cut` is taken out. */
 function subtract(ranges, [a, b]) {
@@ -66,6 +67,8 @@ export default function App() {
   const patchStyle = (patch) => setSubStyle((s) => ({ ...s, ...patch }));
 
   const [busy, setBusy] = useState('');
+  const [held, setHeld] = useState(null); // earlier work that is not opened by itself (see below)
+  useEffect(() => (busy ? keepAwake() : undefined), [!!busy]);
   const [status, setStatus] = useState('');
   const [error, setError] = useState('');
   const [progress, setProgress] = useState(0);
@@ -99,7 +102,10 @@ export default function App() {
       if (!p?.file) return;
       const file = p.file instanceof File ? p.file : new File([p.file], p.name || 'video', { type: p.file.type });
       const segments = (p.segments || []).map((s, i) => ({ ...s, id: s.id || `r${i}` }));
-      onPick(file, { segments, missing: p.missing || [] });
+      const open = () => { setHeld(null); onPick(file, { segments, missing: p.missing || [] }); };
+      // The page died while opening this file last time: ask first, or it could crash again and again.
+      if (load('kd_opening', '')) setHeld({ name: file.name, lines: segments.length, open });
+      else open();
     });
   }, []);
 
@@ -118,6 +124,7 @@ export default function App() {
 
   async function onPick(f, restored = null) {
     if (!f) return;
+    setHeld(null);
     setError(''); setSegments(restored?.segments || []); setMissing(restored?.missing || []); setIssues({}); clipCache.current.clear(); resetOutputs();
     if (!restored) {
       saveProject({ file: f, name: f.name, segments: [], missing: [], saved: Date.now() });
@@ -129,14 +136,16 @@ export default function App() {
     setIsVideo(f.type.startsWith('video/') || /\.(mp4|mov|webm|mkv|m4v)$/i.test(f.name));
     setBusy('decode'); setStatus('កំពុងអានសំឡេងពីឯកសារ…');
     try {
-      originalRef.current = await decodeMedia(f);
+      originalRef.current = null; // free the old sound first
+      save('kd_opening', '1');
+      originalRef.current = await decodeMedia(f, (p) => setStatus(`កំពុងអានសំឡេងពីឯកសារ… ${Math.round(p * 100)}%`));
       setStatus(restored
         ? `✓ បានបន្តការងារពីមុន (${restored.segments.length} ឃ្លា)${restored.missing.length ? ' — ចុច «🔁 បកប្រែតែផ្នែកដែលខ្វះ» ដើម្បីបន្តបកប្រែ' : ''}`
         : `រួចរាល់ — រយៈពេល ${fmt(originalRef.current.duration)}`);
     } catch (e) {
       originalRef.current = null;
       setError(e.message); setStatus('');
-    } finally { setBusy(''); }
+    } finally { save('kd_opening', ''); setBusy(''); }
   }
 
   async function onFixLines() {
@@ -259,8 +268,7 @@ export default function App() {
         else if (c.late > 1) notes[c.id] = `សំឡេងចាប់ផ្តើមយឺត ${c.late.toFixed(1)} វិនាទី — សូមសម្រួលឃ្លាមុនៗឱ្យខ្លី`;
       }
       setIssues(notes);
-      const mixed = await mixDub({ original: originalRef.current, clips: placed, duration, bgVolume: bgVolume / 100 });
-      const blob = encodeWav(mixed);
+      const blob = await mixDub({ original: originalRef.current, clips: placed, duration, bgVolume: bgVolume / 100 });
       setMixBlob(blob); setMixUrl(URL.createObjectURL(blob));
       const timing = Object.keys(notes).length - failed.size;
       if (failed.size) {
@@ -289,7 +297,7 @@ export default function App() {
         if (cues) await loadSubtitleFont(cues.map((c) => c.text).join(' '));
         setStatus(withDub ? 'កំពុងបង្កើតវីដេអូ (សំឡេង Dub + អក្សររត់)…' : 'កំពុងដាក់អក្សររត់ក្នុងវីដេអូ…');
         if (!subs || cues.length) {
-          out = await exportWithBrowser({ videoFile: file, audioBlob: withDub ? mixBlob : null, cues, style: subStyle, onProgress: setProgress });
+          out = await exportWithBrowser({ videoFile: file, audioBlob: withDub ? mixBlob : null, cues, style: subStyle, onProgress: setProgress, onStatus: setStatus });
         }
       } catch (e) {
         console.warn('Browser export failed, using ffmpeg instead:', e);
@@ -300,7 +308,7 @@ export default function App() {
         if (outVideoUrl) URL.revokeObjectURL(outVideoUrl);
         setOutVideoUrl(URL.createObjectURL(out));
         downloadBlob(out, `${baseName(file)}_khmer${withDub ? '' : '_sub'}.mp4`);
-        setStatus('វីដេអូរួចរាល់ ហើយបានទាញយកហើយ!');
+        setStatus('វីដេអូរួចរាល់! បើមិនឃើញក្នុង Downloads សូមចុច «⬇ រក្សាទុកវីដេអូ» ខាងក្រោម។');
         return;
       }
       setProgress(0);
@@ -319,7 +327,7 @@ export default function App() {
       if (outVideoUrl) URL.revokeObjectURL(outVideoUrl);
       setOutVideoUrl(URL.createObjectURL(out));
       downloadBlob(out, `${baseName(file)}_khmer${withDub ? '' : '_sub'}.mp4`);
-      setStatus('វីដេអូរួចរាល់ ហើយបានទាញយកហើយ!');
+      setStatus('វីដេអូរួចរាល់! បើមិនឃើញក្នុង Downloads សូមចុច «⬇ រក្សាទុកវីដេអូ» ខាងក្រោម។');
     } catch (e) {
       const m = e.message || String(e);
       setError(/ffmpeg|wasm|Worker|import/i.test(m) && !/^ffmpeg បរាជ័យ/.test(m)
@@ -327,6 +335,16 @@ export default function App() {
         : m);
       setStatus('');
     } finally { setBusy(''); }
+  }
+
+  // Phones often block a download that starts by itself after a long export; a tap on this always counts.
+  async function onSaveVideo() {
+    const name = `${baseName(file)}_khmer.mp4`;
+    const video = new File([outVideoBlob.current], name, { type: 'video/mp4' });
+    if (canShareFile(video)) {
+      try { await navigator.share({ files: [video] }); return; } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    downloadBlob(outVideoBlob.current, name);
   }
 
   const stepReady = useMemo(() => ({
@@ -343,6 +361,19 @@ export default function App() {
           <p>{APP_TAGLINE}</p>
         </div>
       </header>
+
+      {isInAppBrowser && (
+        <p className="notice">⚠ អ្នកកំពុងបើកក្នុង Facebook, Messenger ឬ app ផ្សេង ដែលអាចជ្រើស ឬទាញយកវីដេអូមិនបាន។ សូមចុច ⋯ រួចជ្រើស «Open in browser» ដើម្បីបើកក្នុង Chrome ឬ Safari។</p>
+      )}
+      {held && (
+        <div className="notice">
+          ការងារពីមុននៅមាន៖ {held.name} ({held.lines} ឃ្លា)។ លើកមុនទំព័របានបិទពេលកំពុងបើកឯកសារនេះ។
+          <div className="inline wrap">
+            <button className="ghost" onClick={held.open}>បន្តការងារពីមុន</button>
+            <button className="ghost" onClick={() => setHeld(null)}>ចាប់ផ្តើមថ្មី</button>
+          </div>
+        </div>
+      )}
 
       <section className="card">
         <h2><span className="num">⚙</span> Gemini API</h2>
@@ -375,7 +406,7 @@ export default function App() {
           {file ? <span>📁 {file.name} {duration ? `· ${fmt(duration)}` : ''}</span> : <span>ចុច ឬអូសឯកសារមកទីនេះ (MP4, MOV, WEBM, MP3…)</span>}
         </label>
         {fileUrl && (isVideo
-          ? <video className="media" src={fileUrl} controls />
+          ? <video className="media" src={fileUrl} controls playsInline />
           : <audio className="media" src={fileUrl} controls />)}
         <label className="block">ការណែនាំបន្ថែមសម្រាប់ការបកប្រែ (ស្រេចចិត្ត)
           <input value={extra} onChange={(e) => setExtra(e.target.value)} placeholder="ឧ. ប្រើភាសាកម្រិតផ្លូវការ, ហៅតួអង្គថា 'បង'…" />
@@ -388,14 +419,15 @@ export default function App() {
             🔁 បកប្រែតែផ្នែកដែលខ្វះ ({missing.length}) — មិនបាត់ឃ្លាដែលមានរួច
           </button>
         )}
-        {!apiKey.trim() && file && <p className="hint warn">សូមបញ្ចូល Gemini API key ខាងលើ។</p>}
+        {!apiKey.trim() && <p className="hint warn">⚠ សូមបញ្ចូល Gemini API key ខាងលើសិន ទើបប៊ូតុងបកប្រែចុចបាន។ Key ដែលបានដាក់លើកុំព្យូទ័រ មិនមកលើទូរស័ព្ទទេ — ត្រូវដាក់ម្តងទៀត។</p>}
+        {isPhone && <p className="hint">📱 ពេលកំពុងដំណើរការ សូមទុកទំព័រនេះឱ្យបើក កុំប្តូរទៅ app ផ្សេង។ វីដេអូខ្លីដំណើរការល្អជាងលើទូរស័ព្ទ។</p>}
       </section>
 
       {segments.length > 0 && (
         <section className="card">
           <div className="head">
             <h2><span className="num">3</span> ពិនិត្យ និងកែការបកប្រែ ({segments.length})</h2>
-            <div className="inline">
+            <div className="inline wrap">
               {badLines > 0 && (
                 <button className="ghost" disabled={!!busy || !apiKey.trim()} onClick={onFixLines} title="ឱ្យ Gemini បកប្រែឃ្លាដែលមានសញ្ញា ⚠ ម្តងទៀត">
                   {busy === 'fix' ? 'កំពុងកែ…' : `🔧 កែឃ្លាដែលខុស (${badLines})`}
@@ -563,7 +595,8 @@ export default function App() {
       {outVideoUrl && (
         <section className="card">
           <h2>វីដេអូដែលបាន Export</h2>
-          <video className="media" src={outVideoUrl} controls />
+          <video className="media" src={outVideoUrl} controls playsInline />
+          <button className="primary" onClick={onSaveVideo}>⬇ រក្សាទុកវីដេអូ</button>
         </section>
       )}
 

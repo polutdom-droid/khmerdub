@@ -99,7 +99,7 @@ audio.media { background: transparent; }
 
 .toast {
   position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
-  max-width: min(92vw, 720px); background: #16203d; border: 1px solid var(--line);
+  width: max-content; max-width: min(92vw, 720px); background: #16203d; border: 1px solid var(--line);
   padding: 10px 16px; border-radius: 12px; display: flex; align-items: center; gap: 10px;
   box-shadow: 0 10px 30px rgba(0,0,0,.4); font-size: 14px;
 }
@@ -111,3 +111,18 @@ audio.media { background: transparent; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 footer { text-align: center; color: var(--muted); font-size: 12px; margin-top: 28px; }
+
+.notice {
+  margin: 0 0 16px; padding: 12px 16px; border: 1px solid #fbbf24; border-radius: 12px; color: #fde68a;
+  display: flex; flex-direction: column; gap: 10px; font-size: 14px;
+}
+/* Phones: iPhone zooms the page into any field with text under 16px. */
+@media (max-width: 640px), (pointer: coarse) {
+  input, select, textarea { font-size: 16px; }
+  .app { padding: 18px 10px 110px; }
+  .card { padding: 14px; }
+  .meta { flex-wrap: wrap; }
+  .meta input { width: 76px; }
+  .segs { max-height: 70vh; }
+  .icon { min-width: 40px; min-height: 40px; }
+}

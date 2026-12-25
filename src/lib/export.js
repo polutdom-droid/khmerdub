@@ -2,13 +2,16 @@
 // drawn on it when asked, plus the dubbed WAV as the soundtrack. Unlike ffmpeg.wasm, nothing has to fit in
 // its small memory, so long videos (an hour or more) work too.
 import { drawSubtitle } from './subtitles.js';
+import { isPhone } from './device.js';
+
+const AAC_BITRATE = isPhone ? 128000 : 192000; // one channel on phones
 
 /**
  * cues: [{ start, end, text }] to burn in, or null to keep the picture as it is.
  * Returns an MP4 Blob, or null when this browser cannot do it (the caller then uses ffmpeg).
  */
-export async function exportWithBrowser({ videoFile, audioBlob, cues, style, onProgress }) {
-  if (typeof VideoEncoder === 'undefined' || typeof AudioEncoder === 'undefined') return null;
+export async function exportWithBrowser({ videoFile, audioBlob, cues, style, onProgress, onStatus }) {
+  if (typeof VideoEncoder === 'undefined') return null;
   const {
     Input, Output, BlobSource, BufferTarget, Mp4OutputFormat, ALL_FORMATS, QUALITY_HIGH,
     EncodedPacketSink, EncodedVideoPacketSource, EncodedAudioPacketSource, VideoSampleSink, CanvasSource,
@@ -28,20 +31,31 @@ export async function exportWithBrowser({ videoFile, audioBlob, cues, style, onP
   // Sound: the dubbed WAV, or else the video's own sound. Copied when MP4 can hold it as it is,
   // otherwise encoded as AAC (plays everywhere).
   let audio = null;
-  const aTrack = audioBlob
-    ? await new Input({ source: new BlobSource(audioBlob), formats: ALL_FORMATS }).getPrimaryAudioTrack()
+  const trackOf = (blob) => new Input({ source: new BlobSource(blob), formats: ALL_FORMATS }).getPrimaryAudioTrack();
+  let aTrack = audioBlob
+    ? await trackOf(audioBlob)
     : await video.getPrimaryAudioTrack();
   if (audioBlob && !aTrack) return null;
-  const aCodec = aTrack && await aTrack.getCodec();
+  let aCodec = aTrack && await aTrack.getCodec();
+  // iPhones before iOS 26 (and some others) can encode the picture but not the sound: ffmpeg makes only the sound.
+  if (audioBlob) {
+    const opts = { numberOfChannels: await aTrack.getNumberOfChannels(), sampleRate: await aTrack.getSampleRate(), bitrate: AAC_BITRATE };
+    if (typeof AudioEncoder === 'undefined' || !(await canEncodeAudio('aac', opts))) {
+      const { wavToAac } = await import('./mux.js');
+      aTrack = await trackOf(await wavToAac(audioBlob, onStatus));
+      aCodec = await aTrack.getCodec();
+      onStatus?.('កំពុងបង្កើតវីដេអូ…');
+    }
+  }
   // Only AAC and MP3 play everywhere (QuickTime, phones); others (Opus, PCM…) are encoded again.
-  if (aTrack && !audioBlob && ['aac', 'mp3'].includes(aCodec)) {
+  if (aTrack && ['aac', 'mp3'].includes(aCodec)) {
     audio = { track: aTrack, copy: true, source: new EncodedAudioPacketSource(aCodec) };
     output.addAudioTrack(audio.source);
   } else if (aTrack) {
     if (!(await aTrack.canDecode().catch(() => false))) return null;
-    const opts = { numberOfChannels: await aTrack.getNumberOfChannels(), sampleRate: await aTrack.getSampleRate(), bitrate: 192000 };
+    const opts = { numberOfChannels: await aTrack.getNumberOfChannels(), sampleRate: await aTrack.getSampleRate(), bitrate: AAC_BITRATE };
     if (!(await canEncodeAudio('aac', opts))) return null;
-    audio = { track: aTrack, source: new AudioSampleSource({ codec: 'aac', bitrate: 192000 }) };
+    audio = { track: aTrack, source: new AudioSampleSource({ codec: 'aac', bitrate: AAC_BITRATE }) };
     output.addAudioTrack(audio.source);
   }
 

@@ -30,19 +30,29 @@ async function run(store, mode, fn) {
 // Storage problems (private mode, disk full) must never stop the real work.
 const safe = (p, fallback) => p.catch((e) => { console.warn('Could not use browser storage:', e); return fallback; });
 
-export const loadProject = () => safe(run('project', 'readonly', (s) => s.get('current')), null);
-const put = (data) => safe(run('project', 'readwrite', (s) => s.put(data, 'current')));
+// The file has its own entry, so saving a line does not write a whole video again.
+const read = (key) => safe(run('project', 'readonly', (s) => s.get(key)), null);
+const put = (data, key = 'current') => safe(run('project', 'readwrite', (s) => s.put(data, key)));
+
+export async function loadProject() {
+  const cur = await read('current');
+  return cur && { ...cur, file: cur.file || await read('file') };
+}
 
 // Writes happen one after another, in the order they were asked for.
 let pending = Promise.resolve();
 const queue = (fn) => (pending = pending.then(fn, fn));
 
 /** A new project (a new file chosen): replaces the old one. */
-export const saveProject = (data) => queue(() => put(data));
+export const saveProject = ({ file, ...data }) => queue(async () => {
+  await safe(run('project', 'readwrite', (s) => s.clear()));
+  await put(file, 'file');
+  await put(data);
+});
 
 /** Only the parts that changed: the file itself is written once, not with every line. */
 export const updateProject = (patch) => queue(async () => {
-  const cur = await loadProject();
+  const cur = await read('current');
   if (cur) await put({ ...cur, ...patch, saved: Date.now() });
 });
 
